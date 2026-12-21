@@ -5,13 +5,16 @@
 #   跑完后在这次运行页面最下面的 Artifacts 里下载编译好的 exe。
 #
 # 这个文件只是把官方 flutter-build.yml 里“Windows x64”那一段单独拿出来，
-# 去掉了签名、MSI 和其他平台，并在编译前加了“应用自定义设置”和“换图标”两步。
+# 去掉了签名、MSI 和其他平台，并在编译前加了“应用自定义设置”“改界面”“换图标”三步。
 #
-# 脚本版本 3（2026-12-21）。填了软件名字时，除了改名、内置服务器、换图标，还会：
+# 脚本版本 4（2026-12-21）。填了软件名字时，除了改名、内置服务器、换图标，还会：
 #   - 把默认显示方式改成“适应窗口”
-#   - 去掉主界面左下角的“由 RustDesk 提供支持”
-#   - 在“关于”页保留原作者版权声明，并加上“修改版 + AGPL-3.0 + 源代码地址（本仓库）”
+#   - 运行同一个目录里的 zydesk_ui.py，把界面改成自己的样子
+#     （新的主界面、设备改名、青绿色主色、“关于”页的“开源许可”入口）
+#   - 正式编译之前，先用几分钟检查界面代码有没有写错（“检查界面代码”那一步），
+#     有错就马上停下并把错误列出来，不用等四十多分钟
 # 不填软件名字时，以上都不做，编出来的就是官方原版。
+# 需要两个文件都在 .github/workflows/ 目录里：my-windows-build.yml 和 zydesk_ui.py。
 # 依据的官方版本：rustdesk/rustdesk 提交 ce7424b360ac757a23796f218100bed6f667d576（1.5.5）。
 # 各种版本号和下载校验值在运行时直接从仓库里的 flutter-build.yml 读取，
 # 所以以后同步官方代码时，一般不需要改这个文件。
@@ -57,9 +60,152 @@ jobs:
       platform: x64
       target_version: Windows10
 
+  # 先花几分钟检查界面代码（zydesk_ui.py 改出来的结果）有没有写错。
+  # 做法：改之前、改之后各让 Flutter 的代码检查工具看一遍，只要“改之后多出来的错误”。
+  # 有新错误就停在这里，并把错误列在这次运行页面的下方。
+  check-ui:
+    name: 检查界面代码
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Decide what to check
+        id: plan
+        shell: python3 {0}
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          import json, os, re, sys
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+              inputs = json.load(f).get("inputs") or {}
+          name = (inputs.get("app_name") or "").strip()
+          run = "1" if name and name.lower() != "rustdesk" else "0"
+
+          text = open(".github/workflows/flutter-build.yml", encoding="utf-8", errors="replace").read()
+          m = re.search(r'^  FLUTTER_VERSION: "([0-9.]+)"', text, re.M)
+          if not m:
+              print("::error::.github/workflows/flutter-build.yml: cannot find FLUTTER_VERSION. Upstream changed; this build script needs an update.")
+              sys.exit(1)
+
+          if run == "1" and not os.path.isfile(".github/workflows/zydesk_ui.py"):
+              print("::error::找不到 .github/workflows/zydesk_ui.py。请把 zydesk_ui.py 也上传到仓库的 .github/workflows/ 目录（和 my-windows-build.yml 放在一起）")
+              sys.exit(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"run={run}\n")
+              f.write(f"flutter={m.group(1)}\n")
+          print("run =", run, "| flutter =", m.group(1))
+          if run == "0":
+              print("没有填软件名字：不改界面，所以没有东西要检查。")
+
+      - name: Install flutter
+        if: ${{ steps.plan.outputs.run == '1' }}
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ steps.plan.outputs.flutter }}
+
+      - name: Get Flutter packages (lockfile enforced)
+        if: ${{ steps.plan.outputs.run == '1' }}
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      # 官方代码本身就会报一些错（有个文件要到正式编译时才生成），所以先记下“原来有哪些”
+      - name: Analyze the original code
+        if: ${{ steps.plan.outputs.run == '1' }}
+        working-directory: flutter
+        run: |
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings > ../analyze-before.txt 2>&1 || true
+          tail -n 3 ../analyze-before.txt
+
+      - name: Apply interface changes
+        if: ${{ steps.plan.outputs.run == '1' }}
+        env:
+          PYTHONUTF8: "1"
+        run: python3 .github/workflows/zydesk_ui.py
+
+      - name: Analyze the changed code
+        if: ${{ steps.plan.outputs.run == '1' }}
+        working-directory: flutter
+        run: |
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings > ../analyze-after.txt 2>&1 || true
+          tail -n 3 ../analyze-after.txt
+
+      - name: Report new errors
+        if: ${{ steps.plan.outputs.run == '1' }}
+        shell: python3 {0}
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          import collections, os, re, sys
+
+          def load(path):
+              """返回 (这份检查结果是否完整, [(文件, 行号, 说明, 代号), ...])，只收“错误”这一级。"""
+              text = open(path, encoding="utf-8", errors="replace").read()
+              text = re.sub(r"\x1b\[[0-9;]*m", "", text)  # 去掉颜色控制符
+              finished = bool(re.search(r"\d+ issues? found|No issues found", text))
+              errors = []
+              for line in text.splitlines():
+                  # 每一行的样子：  error • 说明 • lib/xxx.dart:行:列 • 代号  （分隔符也可能是 -）
+                  for sep in (" \u2022 ", " - "):
+                      parts = [x.strip() for x in line.split(sep)]
+                      if len(parts) < 4 or parts[0] != "error":
+                          continue
+                      m = re.fullmatch(r"(.+\.dart):(\d+):(\d+)", parts[-2])
+                      if not m:
+                          continue
+                      errors.append((m.group(1).replace("\\", "/"), int(m.group(2)), sep.join(parts[1:-2]), parts[-1]))
+                      break
+              return finished, errors
+
+          ok_before, before = load("analyze-before.txt")
+          ok_after, after = load("analyze-after.txt")
+          summary = open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8")
+          summary.write("## 界面代码检查\n\n")
+
+          if not (ok_before and ok_after):
+              # 检查工具自己没跑完（和界面代码无关）：不拦着编译，只提醒一下
+              print("::warning::界面代码检查没有正常跑完，这次跳过检查，直接编译")
+              summary.write("- 检查工具没有正常跑完，这次跳过了检查（不影响编译）\n")
+              sys.exit(0)
+
+          # 行号会因为插入了新代码而变化，所以按“文件 + 说明 + 代号”来比较
+          left = collections.Counter((f, msg, code) for f, _, msg, code in before)
+          # 官方代码原本就有的那几种错（缺少编译时才生成的文件造成的），新代码里再出现同样的也不算
+          known = {(msg, code) for _, _, msg, code in before}
+          new, same_kind = [], 0
+          for f, line, msg, code in after:
+              key = (f, msg, code)
+              if left[key] > 0:
+                  left[key] -= 1
+              elif (msg, code) in known:
+                  same_kind += 1
+              else:
+                  new.append((f, line, msg, code))
+
+          print(f"errors before: {len(before)}, after: {len(after)}, new: {len(new)}, same kind as before: {same_kind}")
+          if not new:
+              summary.write("- 结果：通过，界面改动没有带来新的错误\n")
+              sys.exit(0)
+
+          summary.write(f"- 结果：没通过，界面改动带来了 {len(new)} 处错误。把下面这张表发给写脚本的人：\n\n")
+          summary.write("| 文件 | 行 | 错误 | 代号 |\n|---|---|---|---|\n")
+          for f, line, msg, code in new[:60]:
+              print(f"::error file=flutter/{f},line={line}::{msg} ({code})")
+              cell = msg.replace("|", "/")
+              summary.write(f"| `{f}` | {line} | {cell} | `{code}` |\n")
+          if len(new) > 60:
+              summary.write(f"\n（还有 {len(new) - 60} 处没有列出）\n")
+          sys.exit(1)
+
   build-windows:
     name: Windows x64
-    needs: [generate-bridge, build-topmost]
+    needs: [generate-bridge, build-topmost, check-ui]
     runs-on: windows-2022
     timeout-minutes: 300
     steps:
@@ -133,7 +279,7 @@ jobs:
               fail("key 不合格：应该是 44 个字符、以 = 结尾的一串（服务器上 id_ed25519.pub 文件的内容）")
           if bool(server) != bool(key):
               fail("server 和 key 要么都填，要么都留空")
-          # 源代码地址 = 这个仓库本身的地址，写进“关于”页（开源许可证要求让用户能找到源代码）
+          # 源代码地址 = 这个仓库本身的地址，显示在“关于 -> 开源许可”里（开源许可证要求让用户能找到源代码）
           source_url = ""
           if name:
               repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
@@ -153,8 +299,6 @@ jobs:
           config_rs = "libs/hbb_common/src/config.rs"
           runner_rc = "flutter/windows/runner/Runner.rc"
           packer_toml = "libs/portable/Cargo.toml"
-          common_dart = "flutter/lib/common.dart"
-          setting_dart = "flutter/lib/desktop/pages/desktop_setting_page.dart"
 
           if name:
               # 程序内部使用的软件名：窗口标题、安装目录、服务名、配置目录都跟着它走
@@ -171,22 +315,9 @@ jobs:
               patch(packer_toml, rb'(\nOriginalFilename = ")[^"]*(")', f"{name}.exe")
               patch(packer_toml, rb'(\nFileDescription = ")[^"]*(")', f"{name} Remote Desktop")
 
-              # ---- 下面三项是“变成自己的品牌”的收尾（脚本版本 3 新增）----
-              # 1) 默认显示方式改成“适应窗口”（官方桌面版默认是“原始尺寸”，画面比窗口大时要滚动）
+              # 默认显示方式改成“适应窗口”（官方桌面版默认是“原始尺寸”，画面比窗口大时要滚动）
               patch(config_rs, rb'(keys::OPTION_VIEW_STYLE => self\.get_string\(key, )"original", vec!\["adaptive"\](\),)', '"adaptive", vec!["original"]')
-
-              # 2) 主界面左下角不再显示“由 RustDesk 提供支持”
-              patch(common_dart, rb'(if \()bind\.mainGetBuildinOption\(key: "hide-powered-by-me"\) == \x27Y\x27(\) \{)', "true")
-
-              # 3) “关于”页：原作者的版权声明原样保留，后面加上“这是修改版 + 许可证 + 源代码地址”；
-              #    “网站”链接改成自己的仓库（以后有了自己的网站再换）
-              patch(setting_dart, rb"(launchUrlString\(\x27)https://rustdesk\.com(\x27\);)", source_url)
-              notice = (
-                  f"\\n{name} is a modified version of RustDesk, licensed under the GNU AGPL-3.0, with no warranty."
-                  f"\\n{name} 基于开源软件 RustDesk 修改，按 GNU AGPL-3.0 许可发布，不提供任何担保。"
-                  f"\\nSource code / 源代码: {source_url}"
-              )
-              patch(setting_dart, rb"(Purslane Tech Pte\. Ltd\.\\n\$license)(\x27)", notice)
+              # 界面上的改动（主界面、“关于”页等）都在下一步，由 zydesk_ui.py 来做
 
           if server:
               # 默认连接的服务器，以及校验这台服务器用的公钥
@@ -207,15 +338,29 @@ jobs:
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write("## 这次编译的设置\n\n")
-              f.write("- 编译脚本版本：3\n")
+              f.write("- 编译脚本版本：4\n")
               f.write(f"- 软件名字：`{base}`" + ("" if name else "（没有改名）") + "\n")
               f.write("- 内置服务器：已内置（地址不在这里显示）\n" if server else "- 内置服务器：没有内置（使用官方公共服务器）\n")
               if name:
                   f.write("- 默认显示方式：适应窗口\n")
-                  f.write("- 主界面“由 RustDesk 提供支持”：不显示\n")
-                  f.write(f"- “关于”页里的源代码地址：{source_url}\n")
+                  f.write(f"- “关于 -> 开源许可”里的源代码地址：{source_url}\n")
               f.write(f"- 版本：`{version}`\n")
               f.write(f"- 成品文件名：`{values['OUT_NAME']}`\n")
+
+      # 改界面：运行同目录下的 zydesk_ui.py（只改这次编译用的临时副本，不改仓库）
+      - name: Apply interface changes
+        if: ${{ env.CUSTOM_BRAND == '1' }}
+        shell: python
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          import os, runpy, sys
+
+          path = ".github/workflows/zydesk_ui.py"
+          if not os.path.isfile(path):
+              print(f"::error::找不到 {path}。请把 zydesk_ui.py 也上传到仓库的 .github/workflows/ 目录（和 my-windows-build.yml 放在一起）")
+              sys.exit(1)
+          runpy.run_path(path, run_name="__main__")
 
       # 换图标。仓库里有 .github/my-brand/icon.png 就用它，没有就用内置的默认图标
       - name: Make icons
