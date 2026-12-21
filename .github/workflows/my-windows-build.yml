@@ -5,7 +5,7 @@
 #   跑完后在这次运行页面最下面的 Artifacts 里下载编译好的 exe。
 #
 # 这个文件只是把官方 flutter-build.yml 里“Windows x64”那一段单独拿出来，
-# 去掉了签名、MSI 和其他平台，并在编译前加了一步“应用自定义设置”。
+# 去掉了签名、MSI 和其他平台，并在编译前加了“应用自定义设置”和“换图标”两步。
 # 依据的官方版本：rustdesk/rustdesk 提交 ce7424b360ac757a23796f218100bed6f667d576（1.5.5）。
 # 各种版本号和下载校验值在运行时直接从仓库里的 flutter-build.yml 读取，
 # 所以以后同步官方代码时，一般不需要改这个文件。
@@ -99,20 +99,23 @@ jobs:
         shell: python
         env:
           PYTHONUTF8: "1"
-          IN_APP_NAME: ${{ inputs.app_name }}
-          IN_SERVER: ${{ inputs.server }}
-          IN_KEY: ${{ inputs.key }}
         run: |
-          import os, pathlib, re, sys
+          import json, os, pathlib, re, sys
 
           def fail(msg):
               print(f"::error::{msg}")
               sys.exit(1)
 
-          name = os.environ.get("IN_APP_NAME", "").strip()
-          server = os.environ.get("IN_SERVER", "").strip()
-          key = os.environ.get("IN_KEY", "").strip()
+          # 填写的内容从事件文件里读，不经过环境变量，这样服务器地址和公钥不会出现在公开的编译日志里
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+              inputs = json.load(f).get("inputs") or {}
+          name = (inputs.get("app_name") or "").strip()
+          server = (inputs.get("server") or "").strip()
+          key = (inputs.get("key") or "").strip()
           version = os.environ["VERSION"]
+          for hidden in (server, key):
+              if hidden:
+                  print(f"::add-mask::{hidden}")
 
           if name and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{1,29}", name):
               fail("app_name 不合格：要以英文字母开头，只能有字母、数字、- 和 _，2 到 30 个字符，不能有空格")
@@ -125,14 +128,14 @@ jobs:
           if bool(server) != bool(key):
               fail("server 和 key 要么都填，要么都留空")
 
-          def patch(path, pattern, value):
+          def patch(path, pattern, value, show=True):
               p = pathlib.Path(path)
               data = p.read_bytes()
               new, n = re.subn(pattern, lambda m: m.group(1) + value.encode("utf-8") + m.group(2), data, count=1)
               if n != 1:
                   fail(f"{path}: 没找到要修改的位置（官方代码有变化，编译脚本需要更新）: {pattern.decode()}")
               p.write_bytes(new)
-              print(f"patched {path}: {value}")
+              print(f"patched {path}: {value if show else '(not shown)'}")
 
           config_rs = "libs/hbb_common/src/config.rs"
           runner_rc = "flutter/windows/runner/Runner.rc"
@@ -155,14 +158,15 @@ jobs:
 
           if server:
               # 默认连接的服务器，以及校验这台服务器用的公钥
-              patch(config_rs, rb'(pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new\(")("\.to_owned\(\)\);)', server)
-              patch(config_rs, rb'(pub const RS_PUB_KEY: &str = ")[^"]*(";)', key)
+              patch(config_rs, rb'(pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new\(")("\.to_owned\(\)\);)', server, show=False)
+              patch(config_rs, rb'(pub const RS_PUB_KEY: &str = ")[^"]*(";)', key, show=False)
 
           base = name if name else "rustdesk"
           values = {
               "APP_EXE": f"{base}.exe",
               "OUT_NAME": f"{base}-{version}-x86_64.exe",
               "ARTIFACT_NAME": f"{base}-windows-x64",
+              "CUSTOM_BRAND": "1" if name else "0",
           }
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
               for k, v in values.items():
@@ -172,9 +176,90 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write("## 这次编译的设置\n\n")
               f.write(f"- 软件名字：`{base}`" + ("" if name else "（没有改名）") + "\n")
-              f.write(f"- 内置服务器：`{server}`\n" if server else "- 内置服务器：没有内置（使用官方公共服务器）\n")
+              f.write("- 内置服务器：已内置（地址不在这里显示）\n" if server else "- 内置服务器：没有内置（使用官方公共服务器）\n")
               f.write(f"- 版本：`{version}`\n")
               f.write(f"- 成品文件名：`{values['OUT_NAME']}`\n")
+
+      # 换图标。仓库里有 .github/my-brand/icon.png 就用它，没有就用内置的默认图标
+      - name: Make icons
+        if: ${{ env.CUSTOM_BRAND == '1' }}
+        shell: python
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          import importlib, os, pathlib, subprocess, sys
+
+          subprocess.check_call([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--quiet", "pillow"])
+          importlib.invalidate_caches()
+          from PIL import Image, ImageDraw
+
+          SS = 4  # 先画 4 倍大再缩小，边缘更平滑
+
+
+          def render(size):
+              """默认图标：青绿色圆角方块上一个白色的 Z，Z 的两头各有一个圆点，表示两台电脑连成一条线。"""
+              n = size * SS
+              c0, c1 = (38, 208, 172), (8, 128, 138)
+              grad = Image.new("RGB", (n, n))
+              px = grad.load()
+              for y in range(n):
+                  for x in range(n):
+                      t = (x + y) / (2 * (n - 1))
+                      px[x, y] = tuple(round(c0[i] + (c1[i] - c0[i]) * t) for i in range(3))
+              m = round(n * 0.045)
+              mask = Image.new("L", (n, n), 0)
+              ImageDraw.Draw(mask).rounded_rectangle([m, m, n - 1 - m, n - 1 - m], radius=round(n * 0.225), fill=255)
+              img = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+              img.paste(grad, (0, 0), mask)
+
+              d = ImageDraw.Draw(img)
+              white = (255, 255, 255, 255)
+              a, b = (0.300 * n, 0.315 * n), (0.700 * n, 0.315 * n)
+              c, e = (0.300 * n, 0.685 * n), (0.700 * n, 0.685 * n)
+              sw = 0.108 * n
+              for p, q in ((a, b), (b, c), (c, e)):
+                  d.line([p, q], fill=white, width=round(sw))
+              for p in (b, c):
+                  d.ellipse([p[0] - sw / 2, p[1] - sw / 2, p[0] + sw / 2, p[1] + sw / 2], fill=white)
+              r = 0.092 * n
+              for p in (a, e):
+                  d.ellipse([p[0] - r, p[1] - r, p[0] + r, p[1] + r], fill=white)
+              return img.resize((size, size), Image.LANCZOS)
+
+
+          # 仓库里如果放了 .github/my-brand/icon.png（正方形，至少 256 像素），就用它，不用默认图标
+          custom = pathlib.Path(".github/my-brand/icon.png")
+          if custom.is_file():
+              src = Image.open(custom).convert("RGBA")
+              if src.width != src.height or src.width < 256:
+                  print(f"::error::{custom} 必须是正方形，而且边长至少 256 像素（现在是 {src.width}x{src.height}）")
+                  sys.exit(1)
+              make = lambda s: src.resize((s, s), Image.LANCZOS)
+              print(f"using {custom}")
+          else:
+              make = render
+              print("using the built-in icon")
+
+
+          def save_ico(path, sizes):
+              images = [make(s) for s in sizes]
+              pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+              # 全部存成 BMP 格式，Windows 的资源编译器对这种格式兼容性最好
+              images[-1].save(path, format="ICO", sizes=[(s, s) for s in sizes],
+                              append_images=images[:-1], bitmap_format="bmp")
+              print(f"wrote {path}")
+
+
+          full = [16, 20, 24, 32, 40, 48, 64, 128, 256]
+          save_ico("flutter/windows/runner/resources/app_icon.ico", full)  # 主程序 exe、窗口、任务栏
+          save_ico("res/icon.ico", full)                                   # 最外层那个单文件 exe
+          save_ico("res/tray-icon.ico", [32])                              # 托盘图标（备用）
+          save_ico("flutter/assets/icon.ico", full)                        # 安装后桌面和开始菜单的快捷方式
+          make(256).save("flutter/assets/icon.png")                        # 软件界面左上角和托盘
+          print("wrote flutter/assets/icon.png")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("- 图标：" + ("仓库里的 `.github/my-brand/icon.png`" if custom.is_file() else "内置的默认图标") + "\n")
 
       - name: Restore bridge files
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
