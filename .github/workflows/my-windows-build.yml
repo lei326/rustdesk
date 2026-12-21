@@ -1,0 +1,338 @@
+# 编译我自己的 Windows 版客户端（x64）
+#
+# 放在仓库的 .github/workflows/ 目录里。用法：
+#   仓库页面 -> Actions -> 左侧选“编译我的 Windows 版” -> Run workflow -> 填名字 -> Run
+#   跑完后在这次运行页面最下面的 Artifacts 里下载编译好的 exe。
+#
+# 这个文件只是把官方 flutter-build.yml 里“Windows x64”那一段单独拿出来，
+# 去掉了签名、MSI 和其他平台，并在编译前加了一步“应用自定义设置”。
+# 依据的官方版本：rustdesk/rustdesk 提交 ce7424b360ac757a23796f218100bed6f667d576（1.5.5）。
+# 各种版本号和下载校验值在运行时直接从仓库里的 flutter-build.yml 读取，
+# 所以以后同步官方代码时，一般不需要改这个文件。
+
+name: 编译我的 Windows 版
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: "软件名字：英文字母开头，只能有字母、数字、- 和 _，不能有空格。例如 XxDesk。留空 = 不改名"
+        type: string
+        required: false
+        default: ""
+      server:
+        description: "自己的服务器地址（IP 或域名）。还没有服务器就留空"
+        type: string
+        required: false
+        default: ""
+      key:
+        description: "服务器公钥（服务器上 id_ed25519.pub 文件的内容）。还没有服务器就留空"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  # 生成 Flutter 和 Rust 之间的桥接代码（官方流程，原样调用）
+  generate-bridge:
+    uses: ./.github/workflows/bridge.yml
+    with:
+      use-cache: false
+
+  # 编译隐私模式用到的一个小 DLL（官方流程，原样调用）
+  build-topmost:
+    uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
+    with:
+      upload-artifact: true
+      target: windows-2022
+      configuration: Release
+      platform: x64
+      target_version: Windows10
+
+  build-windows:
+    name: Windows x64
+    needs: [generate-bridge, build-topmost]
+    runs-on: windows-2022
+    timeout-minutes: 300
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      # 从官方的 flutter-build.yml 里读出它固定使用的版本号和下载校验值
+      - name: Read pinned versions from flutter-build.yml
+        shell: python
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          import os, re, sys
+
+          path = ".github/workflows/flutter-build.yml"
+          text = open(path, encoding="utf-8", errors="replace").read()
+          found = {}
+
+          def need(name, pattern):
+              m = re.search(pattern, text, re.M)
+              if not m:
+                  print(f"::error::{path}: cannot find {name}. Upstream changed; this build script needs an update.")
+                  sys.exit(1)
+              found[name] = m.group(1)
+
+          for k in ["SCITER_RUST_VERSION", "LLVM_VERSION", "FLUTTER_VERSION", "VCPKG_COMMIT_ID", "VERSION"]:
+              need(k, rf'^  {k}: "([^"]+)"')
+          need("ENGINE_SHA256", r"windows-x64-release\.zip -Algorithm SHA256\)\.Hash -ne '([0-9a-fA-F]{64})'")
+          need("USBMMIDD_SHA256", r"usbmmidd_v2\.zip -Algorithm SHA256\)\.Hash -ne '([0-9a-fA-F]{64})'")
+          need("PRINTER_DRIVER_SHA256", r"\$checksum_driver = '([0-9a-fA-F]{64})'")
+          need("PRINTER_ADAPTER_SHA256", r"\$checksum_adapter = '([0-9a-fA-F]{64})'")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              for k, v in found.items():
+                  print(f"{k}={v}")
+                  f.write(f"{k}={v}\n")
+
+      # 把名字、服务器地址、公钥写进源码（只改这次编译用的临时副本，不改仓库）
+      - name: Apply custom settings
+        shell: python
+        env:
+          PYTHONUTF8: "1"
+          IN_APP_NAME: ${{ inputs.app_name }}
+          IN_SERVER: ${{ inputs.server }}
+          IN_KEY: ${{ inputs.key }}
+        run: |
+          import os, pathlib, re, sys
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          name = os.environ.get("IN_APP_NAME", "").strip()
+          server = os.environ.get("IN_SERVER", "").strip()
+          key = os.environ.get("IN_KEY", "").strip()
+          version = os.environ["VERSION"]
+
+          if name and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{1,29}", name):
+              fail("app_name 不合格：要以英文字母开头，只能有字母、数字、- 和 _，2 到 30 个字符，不能有空格")
+          if name.lower() == "rustdesk":
+              name = ""
+          if server and not re.fullmatch(r"[A-Za-z0-9.:\[\]-]{1,253}", server):
+              fail("server 不合格：只填 IP 或域名（可以带 :端口），不要带 http:// 和空格")
+          if key and not re.fullmatch(r"[A-Za-z0-9+/]{43}=", key):
+              fail("key 不合格：应该是 44 个字符、以 = 结尾的一串（服务器上 id_ed25519.pub 文件的内容）")
+          if bool(server) != bool(key):
+              fail("server 和 key 要么都填，要么都留空")
+
+          def patch(path, pattern, value):
+              p = pathlib.Path(path)
+              data = p.read_bytes()
+              new, n = re.subn(pattern, lambda m: m.group(1) + value.encode("utf-8") + m.group(2), data, count=1)
+              if n != 1:
+                  fail(f"{path}: 没找到要修改的位置（官方代码有变化，编译脚本需要更新）: {pattern.decode()}")
+              p.write_bytes(new)
+              print(f"patched {path}: {value}")
+
+          config_rs = "libs/hbb_common/src/config.rs"
+          runner_rc = "flutter/windows/runner/Runner.rc"
+          packer_toml = "libs/portable/Cargo.toml"
+
+          if name:
+              # 程序内部使用的软件名：窗口标题、安装目录、服务名、配置目录都跟着它走
+              patch(config_rs, rb'(pub static ref APP_NAME: RwLock<String> = RwLock::new\(")RustDesk("\.to_owned\(\)\);)', name)
+              # exe 文件“属性 -> 详细信息”里显示的内容（版权声明那一行保持官方原样）
+              patch(runner_rc, rb'(VALUE "CompanyName", ")[^"]*(")', name)
+              patch(runner_rc, rb'(VALUE "FileDescription", ")[^"]*(")', f"{name} Remote Desktop")
+              patch(runner_rc, rb'(VALUE "InternalName", ")[^"]*(")', name.lower())
+              patch(runner_rc, rb'(VALUE "OriginalFilename", ")[^"]*(")', f"{name}.exe")
+              patch(runner_rc, rb'(VALUE "ProductName", ")[^"]*(")', name)
+              # 最外层那个单文件 exe 的属性
+              patch(packer_toml, rb'(\ndescription = ")[^"]*(")', f"{name} Remote Desktop")
+              patch(packer_toml, rb'(\nProductName = ")[^"]*(")', name)
+              patch(packer_toml, rb'(\nOriginalFilename = ")[^"]*(")', f"{name}.exe")
+              patch(packer_toml, rb'(\nFileDescription = ")[^"]*(")', f"{name} Remote Desktop")
+
+          if server:
+              # 默认连接的服务器，以及校验这台服务器用的公钥
+              patch(config_rs, rb'(pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new\(")("\.to_owned\(\)\);)', server)
+              patch(config_rs, rb'(pub const RS_PUB_KEY: &str = ")[^"]*(";)', key)
+
+          base = name if name else "rustdesk"
+          values = {
+              "APP_EXE": f"{base}.exe",
+              "OUT_NAME": f"{base}-{version}-x86_64.exe",
+              "ARTIFACT_NAME": f"{base}-windows-x64",
+          }
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              for k, v in values.items():
+                  print(f"{k}={v}")
+                  f.write(f"{k}={v}\n")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("## 这次编译的设置\n\n")
+              f.write(f"- 软件名字：`{base}`" + ("" if name else "（没有改名）") + "\n")
+              f.write(f"- 内置服务器：`{server}`\n" if server else "- 内置服务器：没有内置（使用官方公共服务器）\n")
+              f.write(f"- 版本：`{version}`\n")
+              f.write(f"- 成品文件名：`{values['OUT_NAME']}`\n")
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Ensure unzip is available for Flutter
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null; then
+            choco install unzip --yes --no-progress
+            echo "C:/ProgramData/chocolatey/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install flutter
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+
+      # https://github.com/flutter/flutter/issues/155685
+      - name: Replace engine with rustdesk custom flutter engine
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne $env:ENGINE_SHA256) { throw 'windows-x64-release.zip: SHA-256 mismatch' }
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+
+      - name: Patch flutter
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          if [[ "3.24.5" == ${{ env.FLUTTER_VERSION }} ]]; then
+            git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          fi
+
+      - name: Get Flutter packages (lockfile enforced)
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.SCITER_RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: "rustfmt"
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+
+      # 第一次要从头编译 ffmpeg 等依赖，比较慢；编完会存起来，下次直接用
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: my-x86_64-pc-windows-msvc
+
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        shell: bash
+        run: |
+          if ! $VCPKG_ROOT/vcpkg \
+            install \
+            --triplet x64-windows-static \
+            --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+              echo "$_1:"
+              echo "======"
+              cat "$_1"
+              echo "======"
+              echo ""
+            done
+            exit 1
+          fi
+
+      - name: Save vcpkg binary cache
+        uses: ./.github/actions/vcpkg-cache-save
+        with:
+          name: my-x86_64-pc-windows-msvc
+
+      - name: Build
+        run: |
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          mv ./flutter/build/windows/x64/runner/Release ./rustdesk
+
+          # 虚拟显示器驱动（官方同款，带校验）
+          Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
+          if ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ne $env:USBMMIDD_SHA256) { throw 'usbmmidd_v2.zip: SHA-256 mismatch' }
+          Expand-Archive usbmmidd_v2.zip -DestinationPath .
+          Remove-Item -Path usbmmidd_v2\Win32 -Recurse
+          Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat"
+          mv -Force .\usbmmidd_v2 ./rustdesk
+
+      # 远程打印用的驱动。下载不到或校验不对就跳过，不影响远程控制
+      - name: Add printer driver (optional)
+        run: |
+          try {
+            $baseUrl = 'https://github.com/rustdesk/hbb_common/releases/download/driver'
+            Invoke-WebRequest -Uri "$baseUrl/rustdesk_printer_driver_v4-1.4.zip" -OutFile rustdesk_printer_driver_v4-1.4.zip
+            Invoke-WebRequest -Uri "$baseUrl/printer_driver_adapter.zip" -OutFile printer_driver_adapter.zip
+            $sumDriver = (Get-FileHash -Path rustdesk_printer_driver_v4-1.4.zip -Algorithm SHA256).Hash
+            $sumAdapter = (Get-FileHash -Path printer_driver_adapter.zip -Algorithm SHA256).Hash
+            if ($sumDriver -ne $env:PRINTER_DRIVER_SHA256 -or $sumAdapter -ne $env:PRINTER_ADAPTER_SHA256) {
+              throw 'SHA-256 mismatch'
+            }
+            Expand-Archive rustdesk_printer_driver_v4-1.4.zip -DestinationPath .
+            mkdir ./rustdesk/drivers | Out-Null
+            Move-Item -Force ".\rustdesk_printer_driver_v4-1.4" ./rustdesk/drivers/RustDeskPrinterDriver
+            Expand-Archive printer_driver_adapter.zip -DestinationPath .
+            Move-Item -Force ".\printer_driver_adapter.dll" ./rustdesk/printer_driver_adapter.dll
+            Write-Output "printer driver added"
+          } catch {
+            Write-Output "::warning::printer driver skipped: $_"
+          }
+
+      - name: Download RustDeskTempTopMostWindow artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: topmostwindow-artifacts-x64
+          path: "./rustdesk"
+
+      # 把整个程序目录压成一个双击就能用的 exe
+      - name: Pack into a single exe
+        shell: bash
+        run: |
+          if [ "$APP_EXE" != "rustdesk.exe" ]; then
+            mv "./rustdesk/rustdesk.exe" "./rustdesk/$APP_EXE"
+          fi
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../rustdesk/ -o . -e "../../rustdesk/$APP_EXE"
+          popd
+          mkdir -p ./output
+          mv ./target/release/rustdesk-portable-packer.exe "./output/$OUT_NAME"
+          ls -l ./output
+          sha256sum ./output/*.exe
+
+      - name: Upload result
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ./output/*.exe
+          if-no-files-found: error
