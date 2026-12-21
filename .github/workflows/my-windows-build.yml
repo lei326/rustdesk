@@ -6,6 +6,12 @@
 #
 # 这个文件只是把官方 flutter-build.yml 里“Windows x64”那一段单独拿出来，
 # 去掉了签名、MSI 和其他平台，并在编译前加了“应用自定义设置”和“换图标”两步。
+#
+# 脚本版本 3（2026-12-21）。填了软件名字时，除了改名、内置服务器、换图标，还会：
+#   - 把默认显示方式改成“适应窗口”
+#   - 去掉主界面左下角的“由 RustDesk 提供支持”
+#   - 在“关于”页保留原作者版权声明，并加上“修改版 + AGPL-3.0 + 源代码地址（本仓库）”
+# 不填软件名字时，以上都不做，编出来的就是官方原版。
 # 依据的官方版本：rustdesk/rustdesk 提交 ce7424b360ac757a23796f218100bed6f667d576（1.5.5）。
 # 各种版本号和下载校验值在运行时直接从仓库里的 flutter-build.yml 读取，
 # 所以以后同步官方代码时，一般不需要改这个文件。
@@ -127,6 +133,13 @@ jobs:
               fail("key 不合格：应该是 44 个字符、以 = 结尾的一串（服务器上 id_ed25519.pub 文件的内容）")
           if bool(server) != bool(key):
               fail("server 和 key 要么都填，要么都留空")
+          # 源代码地址 = 这个仓库本身的地址，写进“关于”页（开源许可证要求让用户能找到源代码）
+          source_url = ""
+          if name:
+              repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+              if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}", repo):
+                  fail("读不到仓库名（GITHUB_REPOSITORY），没法生成源代码地址")
+              source_url = f"https://github.com/{repo}"
 
           def patch(path, pattern, value, show=True):
               p = pathlib.Path(path)
@@ -140,6 +153,8 @@ jobs:
           config_rs = "libs/hbb_common/src/config.rs"
           runner_rc = "flutter/windows/runner/Runner.rc"
           packer_toml = "libs/portable/Cargo.toml"
+          common_dart = "flutter/lib/common.dart"
+          setting_dart = "flutter/lib/desktop/pages/desktop_setting_page.dart"
 
           if name:
               # 程序内部使用的软件名：窗口标题、安装目录、服务名、配置目录都跟着它走
@@ -155,6 +170,23 @@ jobs:
               patch(packer_toml, rb'(\nProductName = ")[^"]*(")', name)
               patch(packer_toml, rb'(\nOriginalFilename = ")[^"]*(")', f"{name}.exe")
               patch(packer_toml, rb'(\nFileDescription = ")[^"]*(")', f"{name} Remote Desktop")
+
+              # ---- 下面三项是“变成自己的品牌”的收尾（脚本版本 3 新增）----
+              # 1) 默认显示方式改成“适应窗口”（官方桌面版默认是“原始尺寸”，画面比窗口大时要滚动）
+              patch(config_rs, rb'(keys::OPTION_VIEW_STYLE => self\.get_string\(key, )"original", vec!\["adaptive"\](\),)', '"adaptive", vec!["original"]')
+
+              # 2) 主界面左下角不再显示“由 RustDesk 提供支持”
+              patch(common_dart, rb'(if \()bind\.mainGetBuildinOption\(key: "hide-powered-by-me"\) == \x27Y\x27(\) \{)', "true")
+
+              # 3) “关于”页：原作者的版权声明原样保留，后面加上“这是修改版 + 许可证 + 源代码地址”；
+              #    “网站”链接改成自己的仓库（以后有了自己的网站再换）
+              patch(setting_dart, rb"(launchUrlString\(\x27)https://rustdesk\.com(\x27\);)", source_url)
+              notice = (
+                  f"\\n{name} is a modified version of RustDesk, licensed under the GNU AGPL-3.0, with no warranty."
+                  f"\\n{name} 基于开源软件 RustDesk 修改，按 GNU AGPL-3.0 许可发布，不提供任何担保。"
+                  f"\\nSource code / 源代码: {source_url}"
+              )
+              patch(setting_dart, rb"(Purslane Tech Pte\. Ltd\.\\n\$license)(\x27)", notice)
 
           if server:
               # 默认连接的服务器，以及校验这台服务器用的公钥
@@ -175,8 +207,13 @@ jobs:
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write("## 这次编译的设置\n\n")
+              f.write("- 编译脚本版本：3\n")
               f.write(f"- 软件名字：`{base}`" + ("" if name else "（没有改名）") + "\n")
               f.write("- 内置服务器：已内置（地址不在这里显示）\n" if server else "- 内置服务器：没有内置（使用官方公共服务器）\n")
+              if name:
+                  f.write("- 默认显示方式：适应窗口\n")
+                  f.write("- 主界面“由 RustDesk 提供支持”：不显示\n")
+                  f.write(f"- “关于”页里的源代码地址：{source_url}\n")
               f.write(f"- 版本：`{version}`\n")
               f.write(f"- 成品文件名：`{values['OUT_NAME']}`\n")
 
