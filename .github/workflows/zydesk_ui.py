@@ -1,17 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 界面改动脚本（界面第 1 步）。
+"""ZyDesk 改动脚本（版本 2）。
 
-编译时由 my-windows-build.yml 调用，直接修改官方源码里的界面文件：
+编译时由 my-windows-build.yml 调用，直接修改官方源码：
   1. 主色从蓝色改成青绿色
   2. 主界面换成新布局：左侧菜单 + “这台电脑”卡片 + “远程另一台电脑”卡片 + 设备列表
   3. 设备卡片上加一个小铅笔，可以给设备随便起备注名
   4. “关于”页：开源说明收进“开源许可”入口，点开才显示
   5. 主窗口最小 900x600（新布局需要更宽的窗口）
   6. 新界面文字的中文翻译
+  7. （版本 2）“允许别人远程这台电脑”开关：后台服务在运行时只是暂停/恢复，
+     不再卸掉服务，所以窗口不会关掉重开；右下角菜单里不再有“停止服务”
+  8. （版本 2）自动升级：去自己的服务器检查新版本、只认自己的签名钥匙、
+     有新版本时弹窗提示，点“立即升级”就自动下载安装
 
-每一处都是“找到原文 -> 换成新文”。原文找不到、或者不止一处时，脚本会报错停下，
+每一处都是“找到原文 -> 换成新文”。原文找不到、或者次数不对时，脚本会报错停下，
 不会编出改了一半的东西。它只改这次编译用的临时副本，不改仓库里的源码。
+
+需要的环境变量（由编译脚本给出）：
+  GITHUB_REPOSITORY   仓库名，用来生成源代码地址
+  ZY_VERSION          这次编译的版本号，如 1.0.12
+  ZY_UPDATE_PUBKEY    升级签名钥匙的“公开部分”（64 位十六进制）；没有就不启用自动升级
 
 本文件和它改出来的界面代码一样，按 GNU AGPL-3.0 许可发布。
 """
@@ -19,7 +28,7 @@ import os
 import re
 import sys
 
-UI_VERSION = "1"
+UI_VERSION = "2"
 
 ROOT = os.environ.get("ZY_ROOT", ".")
 
@@ -30,12 +39,19 @@ SETTING = "flutter/lib/desktop/pages/desktop_setting_page.dart"
 COMMON = "flutter/lib/common.dart"
 MAIN = "flutter/lib/main.dart"
 CN = "src/lang/cn.rs"
+RS_COMMON = "src/common.rs"
+RS_ARTIFACT = "src/updater/artifact.rs"
+RS_HTTP = "src/hbbs_http/http_client.rs"
+RS_META = "src/update_metadata.rs"
+RS_UI = "src/ui_interface.rs"
+RS_TRAY = "src/tray.rs"
 
 PATCHES = []
 
 
-def patch(path, what, old, new):
-    PATCHES.append((path, what, old, new))
+def patch(path, what, old, new, count=1):
+    """count：原文应当出现的次数（全部替换）。"""
+    PATCHES.append((path, what, old, new, count))
 
 
 # ---------------------------------------------------------------- 1. 颜色
@@ -98,8 +114,47 @@ patch(HOME, "主界面：新增状态变量", r"""  bool isCardClosed = false;
   // ZyDesk: 0 remote control, 1 device list, 2 membership.
   int _zyNav = 0;
   final RxBool _zyShowPwd = false.obs;
+  // ZyDesk: "new version" popup, shown once per start.
+  Worker? _zyUpdateWorker;
+  bool _zyUpdatePrompted = false;
 
   final RxBool _editHover = false.obs;
+""")
+
+patch(HOME, "主界面：启动时留意有没有新版本", r"""    super.initState();
+    _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
+""", r"""    super.initState();
+    _zyUpdateWorker = ever<String>(stateGlobal.updateUrl, (String url) {
+      _zyPromptUpdate(url);
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _zyPromptUpdate(stateGlobal.updateUrl.value);
+    });
+    _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
+""")
+
+patch(HOME, "主界面：关闭时停止留意", r"""    _uniLinksSubscription?.cancel();
+    Get.delete<RxBool>(tag: 'stop-service');
+""", r"""    _uniLinksSubscription?.cancel();
+    _zyUpdateWorker?.dispose();
+    Get.delete<RxBool>(tag: 'stop-service');
+""")
+
+patch(HOME, "主界面：升级卡片对改了名字的版本也显示", r"""    if (!bind.isCustomClient() &&
+        updateUrl.isNotEmpty &&
+        !isCardClosed &&
+        bind.mainUriPrefixSync().contains('rustdesk')) {
+""", r"""    if (updateUrl.isNotEmpty && !isCardClosed && bind.mainIsInstalled()) {
+""")
+
+patch(HOME, "主界面：升级卡片不再链接到 RustDesk 的发布页", r"""          closeButton: true,
+          help: isToUpdate ? 'Changelog' : null,
+          link: isToUpdate
+              ? 'https://github.com/rustdesk/rustdesk/releases/tag/${bind.mainGetNewVersion()}'
+              : null);
+""", r"""          closeButton: true,
+          help: null,
+          link: null);
 """)
 
 patch(HOME, "主界面：使用新布局", r"""    super.build(context);
@@ -447,8 +502,19 @@ patch(HOME, "主界面：新布局的代码", r"""  buildRightPane(BuildContext 
               ),
               Obx(() => Switch(
                     value: !svcStopped.value,
-                    onChanged: (bool v) {
-                      start_service(v);
+                    onChanged: (bool v) async {
+                      if (isWindows) {
+                        // Wait for the option to be stored, so the switch
+                        // follows at once instead of at the next refresh.
+                        await mainSetBoolOption(kOptionStopService, !v);
+                      } else {
+                        await start_service(v);
+                      }
+                      final bool stopped =
+                          await mainGetBoolOption(kOptionStopService);
+                      if (stopped != svcStopped.value) {
+                        svcStopped.value = stopped;
+                      }
                     },
                   )),
             ],
@@ -456,6 +522,32 @@ patch(HOME, "主界面：新布局的代码", r"""  buildRightPane(BuildContext 
         ],
       ),
     );
+  }
+
+  /// ZyDesk: tell the user once per start that a newer version is published.
+  void _zyPromptUpdate(String url) {
+    if (!mounted || _zyUpdatePrompted || url.isEmpty) {
+      return;
+    }
+    if (!bind.mainIsInstalled()) {
+      return;
+    }
+    _zyUpdatePrompted = true;
+    final String newVersion = bind.mainGetNewVersion();
+    msgBoxCommon(
+        gFFI.dialogManager,
+        'New version available',
+        Text(
+            '${translate('Current version')}: $kZyVersion\n${translate('New version')}: $newVersion'),
+        [
+          dialogButton('Later', isOutline: true, onPressed: () {
+            gFFI.dialogManager.dismissAll();
+          }),
+          dialogButton('Update now', onPressed: () {
+            gFFI.dialogManager.dismissAll();
+            handleUpdate(url);
+          }),
+        ]);
   }
 
   Widget buildZyVipPage(BuildContext context) {
@@ -910,7 +1002,262 @@ patch(SETTING, "关于页：开源许可弹窗", r"""class _AboutState extends S
   Widget build(BuildContext context) {
 """)
 
-# ---------------------------------------------------------------- 7. 中文翻译
+patch(SETTING, "关于页：显示自己的版本号", r"""                  child: Text('${translate('Version')}: $version')
+""", r"""                  child: Text('${translate('Version')}: $kZyVersion ($version)')
+""")
+
+patch(SETTING, "设置页：暂不提供“后台静默自动更新”这个选项", r"""    final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||
+    (isMacOS && bind.mainIsInstalled() && bind.mainIsInstalledDaemon(prompt: false) && !bind.isCustomClient());
+""", r"""    // ZyDesk: the silent background update is not offered yet; new versions are
+    // announced with a prompt on the home page instead.
+    const showAutoUpdate = false;
+""")
+
+# ---------------------------------------------------------------- 7. 检查新版本（界面部分）
+
+patch(COMMON, "改了名字的版本也检查新版本", r"""void checkUpdate() {
+  if (!isWeb) {
+    if (!bind.isCustomClient()) {
+      platformFFI.registerEventHandler(
+""", r"""/// ZyDesk: our own version number, baked in at build time.
+const String kZyVersion = '__ZY_VERSION__';
+
+void checkUpdate() {
+  if (!isWeb) {
+    // ZyDesk: renamed builds check too (against our own update server).
+    if (!isWeb) {
+      platformFFI.registerEventHandler(
+""")
+
+# ---------------------------------------------------------------- 8. 开关不再重开窗口（Rust）
+
+patch(RS_UI, "开关：服务在运行时只暂停/恢复，不卸载服务", r"""        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            if crate::platform::is_installed() {
+                if value == "Y" {
+                    if crate::platform::uninstall_service(true, false) {
+                        return;
+                    }
+                } else {
+                    if crate::platform::install_service() {
+                        return;
+                    }
+                }
+                return;
+            }
+        }
+""", r"""        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            // ZyDesk: while the background service is running, pausing and resuming
+            // only flip the option below (no service removal, no UAC prompt, no
+            // window restart). The service is (re)installed only when it is missing.
+            #[cfg(target_os = "windows")]
+            let zy_service_running = crate::platform::is_self_service_running();
+            #[cfg(not(target_os = "windows"))]
+            let zy_service_running = false;
+            if crate::platform::is_installed() && !zy_service_running {
+                if value == "Y" {
+                    if crate::platform::uninstall_service(true, false) {
+                        return;
+                    }
+                } else {
+                    if crate::platform::install_service() {
+                        return;
+                    }
+                }
+                return;
+            }
+        }
+""")
+
+patch(RS_TRAY, "右下角菜单不再有“停止服务”", r"""    let hide_stop_service = crate::ui_interface::get_builtin_option(
+        keys::OPTION_HIDE_STOP_SERVICE,
+    ) == "Y";
+""", r"""    // ZyDesk: pausing is done with the switch in the main window; this menu entry
+    // would remove the background service altogether.
+    let hide_stop_service = true;
+""")
+
+# ---------------------------------------------------------------- 9. 自动升级（Rust）
+#
+# 官方自带一套升级流程：升级信息带 ed25519 签名，安装包的大小和 SHA-256 写在签了名的
+# 升级信息里，下载完要逐项核对才会安装。这里只改四件事：
+#   - 去哪里查：自己服务器的 21120 端口（官方写死的是 RustDesk 的 GitHub 发布页）
+#   - 认谁的签名：自己的钥匙（官方认的是 RustDesk 的钥匙）
+#   - 和谁比新旧：自己的版本号 ZY_VERSION（官方比的是 1.5.5 这种内核版本号）
+#   - 改了名字的版本也检查（官方对改名版本是关掉的）
+# 服务器现在没有域名和证书，所以这一个地址允许走普通 HTTP；内容有签名保护，改不了。
+
+patch(RS_COMMON, "升级：自己的版本号和升级地址", r"""pub fn check_software_update() {
+    if is_custom_client() {
+        return;
+    }
+""", r"""// ---- ZyDesk: our own update channel ----
+// Update files are published on the built-in server and served over plain HTTP on
+// ZY_UPDATE_PORT. Integrity does not depend on the transport: the update metadata
+// is signed (ed25519, key in update_metadata.rs) and the installer's size and
+// SHA-256 are part of the signed metadata.
+pub const ZY_VERSION: &str = "__ZY_VERSION__";
+const ZY_UPDATE_ENABLED: bool = __ZY_UPDATE_ENABLED__;
+const ZY_UPDATE_PORT: u16 = 21120;
+
+/// "http://<built-in server>:21120/", or None when updates are not set up.
+pub(crate) fn zy_update_base() -> Option<String> {
+    if !ZY_UPDATE_ENABLED {
+        return None;
+    }
+    let server = hbb_common::config::PROD_RENDEZVOUS_SERVER
+        .read()
+        .unwrap()
+        .trim()
+        .to_owned();
+    let host = if server.starts_with('[') {
+        match server.find(']') {
+            Some(i) => server[..=i].to_owned(),
+            None => return None,
+        }
+    } else {
+        match server.matches(':').count() {
+            0 => server.clone(),
+            1 => server.split(':').next().unwrap_or_default().to_owned(),
+            _ => format!("[{}]", server),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("http://{}:{}/", host, ZY_UPDATE_PORT))
+}
+
+/// True for URLs that live under our own update server.
+pub(crate) fn zy_is_update_url(url: &str) -> bool {
+    match zy_update_base() {
+        Some(base) => url.starts_with(&base),
+        None => false,
+    }
+}
+
+pub fn check_software_update() {
+    // ZyDesk: renamed builds check too, against our own update server.
+    if zy_update_base().is_none() {
+        return;
+    }
+""")
+
+patch(RS_COMMON, "升级：发布地址必须在自己的升级服务器上", r"""    let url = url::Url::parse(update_url)?;
+    if url.scheme() != "https" || url.host_str() != Some("github.com") {
+        bail!(
+            "Update URL is not a GitHub HTTPS release URL: {}",
+            update_url
+        );
+    }
+    if url_has_explicit_port(update_url)
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        bail!(
+            "Update URL must not contain credentials or an explicit port: {}",
+            update_url
+        );
+    }
+""", r"""    let url = url::Url::parse(update_url)?;
+    // ZyDesk: release URLs must live under our own update server.
+    if !zy_is_update_url(update_url) || !url.username().is_empty() || url.password().is_some() {
+        bail!("Update URL is not on the update server: {}", update_url);
+    }
+""")
+
+patch(RS_COMMON, "升级：和自己的版本号比新旧", r"""    if get_version_number(&latest_release_version) > get_version_number(crate::VERSION) {
+""", r"""    if get_version_number(&latest_release_version) > get_version_number(ZY_VERSION) {
+""")
+
+patch(RS_COMMON, "升级：去自己的服务器查最新版本", r"""    let (request, url) =
+        hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
+    let proxy_conf = Config::get_socks();
+""", r"""    // ZyDesk: ask our own update server (a small static file) instead of RustDesk's API.
+    let Some(zy_base) = zy_update_base() else {
+        clear_software_update_url();
+        return Ok(());
+    };
+    let url = format!("{zy_base}rustdesk/rustdesk/releases/latest.json");
+    let proxy_conf = Config::get_socks();
+""")
+
+patch(RS_COMMON, "升级：查询改成普通的读取", r"""client.post(&url).json(&request).send().await""",
+      r"""client.get(&url).send().await""", count=2)
+
+patch(RS_ARTIFACT, "升级：升级信息和安装包都从自己的服务器取", r"""    let expected_artifact_url_prefix =
+        format!("https://github.com/rustdesk/rustdesk/releases/download/{release_id}/");
+""", r"""    // ZyDesk: metadata and installer come from our own update server.
+    let Some(zy_base) = crate::common::zy_update_base() else {
+        bail!("No update server is built in");
+    };
+    let expected_artifact_url_prefix =
+        format!("{zy_base}rustdesk/rustdesk/releases/download/{release_id}/");
+""")
+
+patch(RS_ARTIFACT, "升级：只接受自己服务器上的安装包地址", r"""    // Check the raw prefix before Url normalizes default ports.
+    if !url.starts_with("https://github.com/")
+        || parsed.scheme() != "https"
+        || parsed.host_str() != Some("github.com")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+""", r"""    // ZyDesk: only files under our own update server are accepted.
+    if !crate::common::zy_is_update_url(url)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+""")
+
+patch(RS_HTTP, "升级：自己的升级地址允许走 HTTP（同步）", r"""pub fn create_http_client_with_url_strict(url: &str) -> ResultType<SyncClient> {
+    let parsed_url = url::Url::parse(url)?;
+    if parsed_url.scheme() != "https" {
+""", r"""pub fn create_http_client_with_url_strict(url: &str) -> ResultType<SyncClient> {
+    let parsed_url = url::Url::parse(url)?;
+    // ZyDesk: our own update server has no certificate yet; what it serves is
+    // protected by the ed25519 signature and the SHA-256 in the signed metadata.
+    if parsed_url.scheme() != "https" && !crate::common::zy_is_update_url(url) {
+""")
+
+patch(RS_HTTP, "升级：自己的升级地址允许走 HTTP（异步）", r"""pub async fn create_http_client_async_with_url_strict(url: &str) -> ResultType<AsyncClient> {
+    let parsed_url = url::Url::parse(url)?;
+    if parsed_url.scheme() != "https" {
+""", r"""pub async fn create_http_client_async_with_url_strict(url: &str) -> ResultType<AsyncClient> {
+    let parsed_url = url::Url::parse(url)?;
+    // ZyDesk: see create_http_client_with_url_strict above.
+    if parsed_url.scheme() != "https" && !crate::common::zy_is_update_url(url) {
+""")
+
+patch(RS_META, "升级：只认自己的签名钥匙", r"""const TRUSTED_UPDATE_KEYS: &[TrustedUpdateKey] = &[TrustedUpdateKey {
+    key_id: "2026-ed25519-main",
+    algorithm: SIGNATURE_ALGORITHM,
+    public_key: [
+        52, 214, 32, 65, 191, 134, 137, 75, 157, 74, 67, 221, 150, 161, 118, 215, 218, 35, 236,
+        156, 127, 120, 133, 156, 197, 141, 37, 22, 47, 106, 181, 177,
+    ],
+}];
+""", r"""// ZyDesk: only update metadata signed with our own key is trusted.
+const TRUSTED_UPDATE_KEYS: &[TrustedUpdateKey] = &[TrustedUpdateKey {
+    key_id: "zydesk-ed25519-1",
+    algorithm: SIGNATURE_ALGORITHM,
+    public_key: [
+        __ZY_PUBKEY_BYTES__,
+    ],
+}];
+""")
+
+# ---------------------------------------------------------------- 10. 中文翻译
 
 # 界面代码里写的是英文（左边），中文界面显示右边；别的语言显示英文原文。
 CN_NEW = [
@@ -940,6 +1287,14 @@ CN_NEW = [
     ("License text", "许可证全文"),
     ("Membership and the high-speed channel are under development.",
      "会员和高速通道正在开发中。"),
+    ("New version available", "发现新版本"),
+    ("Current version", "当前版本"),
+    ("New version", "新版本"),
+    ("Later", "以后再说"),
+    ("Update now", "立即升级"),
+    # 升级装完后右下角弹出的那条系统通知
+    ("Updated successfully!", "升级成功！"),
+    ("Update failed!", "升级失败！"),
 ]
 
 # 已有的中文说法，换成和新界面一致的叫法：（英文原文，原来的中文，新的中文）
@@ -951,6 +1306,8 @@ CN_CHANGE = [
     ("Numeric one-time password", "一次性密码为数字", "临时密码为数字"),
     ("Enter Remote ID", "输入对方 ID", "输入对方的设备代码"),
     ("Recent sessions", "最近访问过", "最近连过"),
+    ("Service is not running", "服务未运行", "已暂停，别人暂时不能远程这台电脑"),
+    ("Start service", "启动服务", "恢复"),
 ]
 
 CN_ANCHOR = "    ].iter().cloned().collect();\n"
@@ -990,19 +1347,39 @@ def main():
         fail("读不到仓库名（GITHUB_REPOSITORY），没法生成源代码地址")
     source_url = "https://github.com/" + repo
 
+    # 版本号：三段数字，如 1.0.12。最后一段最多两位，这样新旧版本才能比对正确
+    version = (os.environ.get("ZY_VERSION") or "").strip()
+    if not re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,2}", version) or not any(int(x) for x in version.split(".")):
+        fail(f"版本号不合格：{version or '（空）'}。应当是三段数字，如 1.0.12，最后一段最多两位")
+
+    # 升级签名钥匙的公开部分。没有它就不启用自动升级（编出来的软件不会去检查新版本）
+    pubkey = (os.environ.get("ZY_UPDATE_PUBKEY") or "").strip().lower()
+    if pubkey and not re.fullmatch(r"[0-9a-f]{64}", pubkey):
+        fail("升级签名钥匙的公开部分格式不对（应当是 64 位十六进制）")
+    update_enabled = bool(pubkey)
+    key_bytes = bytes.fromhex(pubkey) if pubkey else bytes(32)
+    values = {
+        "__ZY_SOURCE_URL__": source_url,
+        "__ZY_VERSION__": version,
+        "__ZY_UPDATE_ENABLED__": "true" if update_enabled else "false",
+        "__ZY_PUBKEY_BYTES__": ", ".join(str(b) for b in key_bytes),
+    }
+
     # 先在内存里把所有改动都做完；全部成功才写回文件，中途出错就一个文件都不动
     files = {}
-    for path, what, old, new in PATCHES:
+    for path, what, old, new, count in PATCHES:
         if path not in files:
             if not os.path.isfile(os.path.join(ROOT, path)):
                 fail(f"{path}: 找不到这个文件")
             files[path] = read(path)
         text, crlf = files[path]
         n = text.count(old)
-        if n != 1:
-            fail(f"{path}: “{what}”这一处，原文应当正好出现 1 次，实际出现 {n} 次"
-                 "（官方代码有变化，或者界面脚本已经运行过一次；界面脚本需要更新）")
-        files[path] = (text.replace(old, new.replace("__ZY_SOURCE_URL__", source_url)), crlf)
+        if n != count:
+            fail(f"{path}: “{what}”这一处，原文应当正好出现 {count} 次，实际出现 {n} 次"
+                 "（官方代码有变化，或者这个脚本已经运行过一次；脚本需要更新）")
+        for k, v in values.items():
+            new = new.replace(k, v)
+        files[path] = (text.replace(old, new), crlf)
         print(f"{path}: {what}")
 
     if not os.path.isfile(os.path.join(ROOT, CN)):
@@ -1012,7 +1389,7 @@ def main():
         check_words(en, old_zh, new_zh)
         old_line = f'        ("{en}", "{old_zh}"),\n'
         if text.count(old_line) != 1:
-            fail(f"{CN}: 找不到原来的中文说法：{en} = {old_zh}（官方翻译有变化，界面脚本需要更新）")
+            fail(f"{CN}: 找不到原来的中文说法：{en} = {old_zh}（官方翻译有变化，脚本需要更新）")
         text = text.replace(old_line, f'        ("{en}", "{new_zh}"),\n')
     if text.count(CN_ANCHOR) != 1:
         fail(f"{CN}: 找不到词条表的结尾，没法加入新翻译")
@@ -1027,14 +1404,21 @@ def main():
     files[CN] = (text.replace(CN_ANCHOR, "".join(lines) + CN_ANCHOR), crlf)
     print(f"{CN}: 改了 {len(CN_CHANGE)} 条中文说法，加入 {len(CN_NEW)} 条新翻译")
 
+    leftover = [k for k in values if any(k in t for t, _ in files.values())]
+    if leftover:
+        fail(f"脚本内部错误：还有没填上的占位符 {leftover}")
+
     for path, (text, crlf) in files.items():
         write(path, text, crlf)
-    print(f"界面改动完成（界面脚本版本 {UI_VERSION}）：{len(PATCHES)} 处代码，共 {len(files)} 个文件")
+    print(f"改动完成（脚本版本 {UI_VERSION}，软件版本 {version}，自动升级{'已启用' if update_enabled else '未启用'}）："
+          f"{len(PATCHES)} 处代码，共 {len(files)} 个文件")
 
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as f:
-            f.write(f"- 界面脚本版本：{UI_VERSION}（改了 {len(PATCHES)} 处界面代码、{len(CN_CHANGE) + len(CN_NEW)} 条中文文字）\n")
+            f.write(f"- 改动脚本版本：{UI_VERSION}（改了 {len(PATCHES)} 处代码、{len(CN_CHANGE) + len(CN_NEW)} 条中文文字）\n")
+            f.write(f"- 软件版本号：`{version}`\n")
+            f.write("- 自动升级：" + ("已启用（只认你的签名钥匙）\n" if update_enabled else "未启用（仓库里还没有配置签名钥匙 ZYDESK_UPDATE_KEY）\n"))
 
 
 if __name__ == "__main__":

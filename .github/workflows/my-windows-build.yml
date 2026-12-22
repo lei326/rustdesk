@@ -5,17 +5,23 @@
 #   跑完后在这次运行页面最下面的 Artifacts 里下载编译好的 exe。
 #
 # 这个文件只是把官方 flutter-build.yml 里“Windows x64”那一段单独拿出来，
-# 去掉了签名、MSI 和其他平台，并在编译前加了“应用自定义设置”“改界面”“换图标”三步。
+# 去掉了签名、MSI 和其他平台，并在编译前加了“应用自定义设置”“改代码”“换图标”几步。
 #
-# 脚本版本 4（2026-12-21）。填了软件名字时，除了改名、内置服务器、换图标，还会：
+# 脚本版本 5（2026-12-22）。填了软件名字时，除了改名、内置服务器、换图标，还会：
 #   - 把默认显示方式改成“适应窗口”
-#   - 运行同一个目录里的 zydesk_ui.py，把界面改成自己的样子
-#     （新的主界面、设备改名、青绿色主色、“关于”页的“开源许可”入口）
+#   - 运行同一个目录里的 zydesk_ui.py，把软件改成自己的样子
+#     （新的主界面、设备改名、青绿色主色、“关于”页的“开源许可”入口、开关不再重开窗口）
 #   - 正式编译之前，先用几分钟检查界面代码有没有写错（“检查界面代码”那一步），
 #     有错就马上停下并把错误列出来，不用等四十多分钟
+#   - （版本 5）给每次编译一个自己的版本号（1.0.x，自动加一），显示在“关于”页和文件名里
+#   - （版本 5）自动升级：仓库里配置了签名钥匙（Settings -> Secrets and variables -> Actions
+#     里名叫 ZYDESK_UPDATE_KEY 的 secret）时，软件会去内置服务器的 21120 端口检查新版本，
+#     编译结果里除了 exe 还会多出三个“升级文件”，连同 exe 一起发布到服务器上，
+#     已经装好的软件就会提示升级。没有配置钥匙时，编出来的软件不带自动升级。
+#     这次带不带自动升级，运行开始后一分钟左右就会写在运行页面下方的“开始前的检查”里。
 # 不填软件名字时，以上都不做，编出来的就是官方原版。
 # 需要两个文件都在 .github/workflows/ 目录里：my-windows-build.yml 和 zydesk_ui.py。
-# 依据的官方版本：rustdesk/rustdesk 提交 ce7424b360ac757a23796f218100bed6f667d576（1.5.5）。
+# 依据的官方版本：rustdesk/rustdesk 提交 0d0ed8b3ebaffb79f996c24dd583f84fc1c8ce37（1.5.5）。
 # 各种版本号和下载校验值在运行时直接从仓库里的 flutter-build.yml 读取，
 # 所以以后同步官方代码时，一般不需要改这个文件。
 
@@ -36,6 +42,11 @@ on:
         default: ""
       key:
         description: "服务器公钥（服务器上 id_ed25519.pub 文件的内容）。还没有服务器就留空"
+        type: string
+        required: false
+        default: ""
+      version:
+        description: "版本号：一般不用填，每次编译自动加一。要自己指定就填三段数字，如 1.2.0，必须比上一次发布的大"
         type: string
         required: false
         default: ""
@@ -78,6 +89,8 @@ jobs:
         shell: python3 {0}
         env:
           PYTHONUTF8: "1"
+          # 只是“有没有配置签名钥匙”这一个是/否，钥匙本身不会传到这一步
+          HAS_UPDATE_KEY: ${{ secrets.ZYDESK_UPDATE_KEY != '' }}
         run: |
           import json, os, re, sys
 
@@ -85,6 +98,22 @@ jobs:
               inputs = json.load(f).get("inputs") or {}
           name = (inputs.get("app_name") or "").strip()
           run = "1" if name and name.lower() != "rustdesk" else "0"
+
+          # 开始后一分钟内就把“这次带不带自动升级”写在运行页面下方，不用等编完才知道
+          if run == "1":
+              has_key = (os.environ.get("HAS_UPDATE_KEY") or "").strip().lower() == "true"
+              has_server = bool((inputs.get("server") or "").strip())
+              if has_key and has_server:
+                  line = "已配置签名钥匙，这次编出来的软件带自动升级"
+              elif not has_key:
+                  line = "**没有读到签名钥匙**（仓库的 Secrets 里没有名叫 `ZYDESK_UPDATE_KEY` 的一项），这次编出来的软件不带自动升级"
+                  print("::warning::没有读到签名钥匙 ZYDESK_UPDATE_KEY，这次编出来的软件不带自动升级")
+              else:
+                  line = "没有填服务器地址，这次编出来的软件不带自动升级"
+                  print("::warning::没有填服务器地址，这次编出来的软件不带自动升级")
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                  f.write("## 开始前的检查\n\n")
+                  f.write(f"- 自动升级：{line}\n\n")
 
           text = open(".github/workflows/flutter-build.yml", encoding="utf-8", errors="replace").read()
           m = re.search(r'^  FLUTTER_VERSION: "([0-9.]+)"', text, re.M)
@@ -95,6 +124,13 @@ jobs:
           if run == "1" and not os.path.isfile(".github/workflows/zydesk_ui.py"):
               print("::error::找不到 .github/workflows/zydesk_ui.py。请把 zydesk_ui.py 也上传到仓库的 .github/workflows/ 目录（和 my-windows-build.yml 放在一起）")
               sys.exit(1)
+          # 两个文件要配套：这一版编译脚本需要版本 2 或更新的 zydesk_ui.py
+          if run == "1":
+              ui_text = open(".github/workflows/zydesk_ui.py", encoding="utf-8", errors="replace").read()
+              v = re.search(r'^UI_VERSION = "([0-9]+)"', ui_text, re.M)
+              if not v or int(v.group(1)) < 2:
+                  print("::error::仓库里的 zydesk_ui.py 是旧版本，和这个编译脚本不配套。请把新的 zydesk_ui.py 也上传到 .github/workflows/ 目录（覆盖旧的）")
+                  sys.exit(1)
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"run={run}\n")
@@ -123,10 +159,12 @@ jobs:
           flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings > ../analyze-before.txt 2>&1 || true
           tail -n 3 ../analyze-before.txt
 
+      # 这里只检查界面代码，所以版本号随便给一个，签名钥匙也不需要
       - name: Apply interface changes
         if: ${{ steps.plan.outputs.run == '1' }}
         env:
           PYTHONUTF8: "1"
+          ZY_VERSION: "0.0.1"
         run: python3 .github/workflows/zydesk_ui.py
 
       - name: Analyze the changed code
@@ -264,6 +302,7 @@ jobs:
           name = (inputs.get("app_name") or "").strip()
           server = (inputs.get("server") or "").strip()
           key = (inputs.get("key") or "").strip()
+          my_version = (inputs.get("version") or "").strip()
           version = os.environ["VERSION"]
           for hidden in (server, key):
               if hidden:
@@ -279,6 +318,16 @@ jobs:
               fail("key 不合格：应该是 44 个字符、以 = 结尾的一串（服务器上 id_ed25519.pub 文件的内容）")
           if bool(server) != bool(key):
               fail("server 和 key 要么都填，要么都留空")
+          # 自己的版本号（和官方的内核版本号 1.5.5 分开）。不填就用“这是第几次运行”自动生成：
+          # 第 8 次 -> 1.0.8，第 123 次 -> 1.1.23，所以每次编译都比上一次大
+          if my_version:
+              if not re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,2}", my_version) or not any(int(x) for x in my_version.split(".")):
+                  fail("version 不合格：应当是三段数字，如 1.2.0，最后一段最多两位")
+          else:
+              run_number = int(os.environ.get("GITHUB_RUN_NUMBER") or "0")
+              if not 0 < run_number < 100000:
+                  fail("读不到运行编号（GITHUB_RUN_NUMBER），请在 version 一栏手动填一个版本号")
+              my_version = f"1.{run_number // 100}.{run_number % 100}"
           # 源代码地址 = 这个仓库本身的地址，显示在“关于 -> 开源许可”里（开源许可证要求让用户能找到源代码）
           source_url = ""
           if name:
@@ -325,11 +374,13 @@ jobs:
               patch(config_rs, rb'(pub const RS_PUB_KEY: &str = ")[^"]*(";)', key, show=False)
 
           base = name if name else "rustdesk"
+          shown_version = my_version if name else version
           values = {
               "APP_EXE": f"{base}.exe",
-              "OUT_NAME": f"{base}-{version}-x86_64.exe",
+              "OUT_NAME": f"{base}-{shown_version}-x86_64.exe",
               "ARTIFACT_NAME": f"{base}-windows-x64",
               "CUSTOM_BRAND": "1" if name else "0",
+              "ZY_VERSION": my_version,
           }
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
               for k, v in values.items():
@@ -338,16 +389,64 @@ jobs:
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write("## 这次编译的设置\n\n")
-              f.write("- 编译脚本版本：4\n")
+              f.write("- 编译脚本版本：5\n")
               f.write(f"- 软件名字：`{base}`" + ("" if name else "（没有改名）") + "\n")
               f.write("- 内置服务器：已内置（地址不在这里显示）\n" if server else "- 内置服务器：没有内置（使用官方公共服务器）\n")
               if name:
                   f.write("- 默认显示方式：适应窗口\n")
                   f.write(f"- “关于 -> 开源许可”里的源代码地址：{source_url}\n")
-              f.write(f"- 版本：`{version}`\n")
+              f.write(f"- 官方内核版本：`{version}`\n")
               f.write(f"- 成品文件名：`{values['OUT_NAME']}`\n")
 
-      # 改界面：运行同目录下的 zydesk_ui.py（只改这次编译用的临时副本，不改仓库）
+      # 自动升级用的签名钥匙：这里只算出它的“公开部分”，写进软件里（软件靠它认出真的升级包）。
+      # 钥匙本身只在这一步和最后签名那一步用到，不会出现在日志和成品里。
+      - name: Prepare update signing key
+        if: ${{ env.CUSTOM_BRAND == '1' }}
+        shell: python
+        env:
+          PYTHONUTF8: "1"
+          ZY_UPDATE_KEY: ${{ secrets.ZYDESK_UPDATE_KEY }}
+        run: |
+          import os, subprocess, sys
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          def load_key(text):
+              """读出签名钥匙。支持 ssh-keygen 生成的，也支持 openssl 生成的；必须是 ed25519、没有设密码。"""
+              try:
+                  from cryptography.hazmat.primitives import serialization
+              except ImportError:
+                  subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "cryptography"])
+                  from cryptography.hazmat.primitives import serialization
+              from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+              raw = (text.replace("\r\n", "\n").strip() + "\n").encode("utf-8")
+              try:
+                  if b"BEGIN OPENSSH PRIVATE KEY" in raw:
+                      key = serialization.load_ssh_private_key(raw, password=None)
+                  else:
+                      key = serialization.load_pem_private_key(raw, password=None)
+              except Exception:
+                  fail("签名钥匙 ZYDESK_UPDATE_KEY 读不出来。请把钥匙文件的全部内容（从 -----BEGIN 那一行到 -----END 那一行）"
+                       "原样粘贴进去；钥匙不能设密码")
+              if not isinstance(key, Ed25519PrivateKey):
+                  fail("签名钥匙 ZYDESK_UPDATE_KEY 的类型不对：需要 ed25519 类型的钥匙")
+              raw_pub = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+              return key, raw_pub.hex()
+
+          text = os.environ.get("ZY_UPDATE_KEY") or ""
+          pubkey = ""
+          if text.strip():
+              _, pubkey = load_key(text)
+              print("签名钥匙已读到，公开部分：" + pubkey)
+          else:
+              print("::notice::仓库里还没有配置签名钥匙（ZYDESK_UPDATE_KEY），这次编出来的软件不带自动升级")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"ZY_UPDATE_PUBKEY={pubkey}\n")
+
+      # 改代码：运行同目录下的 zydesk_ui.py（只改这次编译用的临时副本，不改仓库）
       - name: Apply interface changes
         if: ${{ env.CUSTOM_BRAND == '1' }}
         shell: python
@@ -597,9 +696,130 @@ jobs:
           ls -l ./output
           sha256sum ./output/*.exe
 
+      # 生成三个“升级文件”，和 exe 放在一起：
+      #   rustdesk-update.json      这个版本的说明：版本号、安装包的下载地址、大小、指纹（SHA-256）
+      #   rustdesk-update.json.sig  用签名钥匙对上面这份说明签的名
+      #   latest.json               一句话：“最新版本是哪个”
+      # 已安装的软件先看 latest.json，发现有新版本就取说明和签名，验过签名、核对过大小和指纹才安装。
+      - name: Make update files
+        if: ${{ env.CUSTOM_BRAND == '1' }}
+        shell: python
+        env:
+          PYTHONUTF8: "1"
+          ZY_UPDATE_KEY: ${{ secrets.ZYDESK_UPDATE_KEY }}
+        run: |
+          import base64, datetime, hashlib, json, os, pathlib, re, subprocess, sys
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          def load_key(text):
+              """读出签名钥匙。支持 ssh-keygen 生成的，也支持 openssl 生成的；必须是 ed25519、没有设密码。"""
+              try:
+                  from cryptography.hazmat.primitives import serialization
+              except ImportError:
+                  subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "cryptography"])
+                  from cryptography.hazmat.primitives import serialization
+              from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+              raw = (text.replace("\r\n", "\n").strip() + "\n").encode("utf-8")
+              try:
+                  if b"BEGIN OPENSSH PRIVATE KEY" in raw:
+                      key = serialization.load_ssh_private_key(raw, password=None)
+                  else:
+                      key = serialization.load_pem_private_key(raw, password=None)
+              except Exception:
+                  fail("签名钥匙 ZYDESK_UPDATE_KEY 读不出来。请把钥匙文件的全部内容（从 -----BEGIN 那一行到 -----END 那一行）"
+                       "原样粘贴进去；钥匙不能设密码")
+              if not isinstance(key, Ed25519PrivateKey):
+                  fail("签名钥匙 ZYDESK_UPDATE_KEY 的类型不对：需要 ed25519 类型的钥匙")
+              raw_pub = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+              return key, raw_pub.hex()
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+              inputs = json.load(f).get("inputs") or {}
+          server = (inputs.get("server") or "").strip()
+          version = os.environ["ZY_VERSION"]
+          out_name = os.environ["OUT_NAME"]
+          pubkey = (os.environ.get("ZY_UPDATE_PUBKEY") or "").strip()
+          summary = open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8")
+
+          if not pubkey or not server:
+              why = "仓库里没有配置签名钥匙" if not pubkey else "没有内置服务器"
+              print(f"::notice::没有生成升级文件：{why}")
+              summary.write(f"- 升级文件：没有生成（{why}）\n")
+              sys.exit(0)
+
+          # 升级服务器 = 内置服务器的主机名 + 21120 端口。这里的算法必须和软件里的
+          # zy_update_base()（src/common.rs，由 zydesk_ui.py 写入）保持一致。
+          if server.startswith("["):
+              end = server.find("]")
+              if end < 0:
+                  fail("server 的写法不对：方括号没有配对")
+              host = server[: end + 1]
+          elif server.count(":") == 0:
+              host = server
+          elif server.count(":") == 1:
+              host = server.split(":")[0]
+          else:
+              host = f"[{server}]"
+          if not host:
+              fail("server 的写法不对：读不出主机名")
+          base = f"http://{host}:21120/"
+          prefix = f"{base}rustdesk/rustdesk/releases/download/{version}/"
+
+          if not re.fullmatch(r"[A-Za-z0-9._-]+", out_name):
+              fail(f"成品文件名里有不允许的字符：{out_name}")
+          exe = pathlib.Path("output") / out_name
+          data = exe.read_bytes()
+          meta = {
+              "schema_version": 1,
+              "app": "rustdesk",
+              "package_id": "rustdesk",
+              "version": version,
+              "release_id": version,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "signature_key_id": "zydesk-ed25519-1",
+              "artifacts": [
+                  {
+                      "platform": "windows",
+                      "arch": "x86_64",
+                      "format": "exe",
+                      "url": prefix + out_name,
+                      "file_name": out_name,
+                      "size": len(data),
+                      "sha256": hashlib.sha256(data).hexdigest(),
+                  }
+              ],
+          }
+          # 签名签的是这份说明的“原样字节”，所以下面写文件时一个字节都不能变（用二进制方式写）
+          meta_bytes = (json.dumps(meta, ensure_ascii=True, indent=2) + "\n").encode("ascii")
+
+          key, key_pub = load_key(os.environ.get("ZY_UPDATE_KEY") or "")
+          if key_pub != pubkey:
+              fail("签名钥匙和已经写进软件的公开部分对不上（编译过程中钥匙被改过？）")
+          signed = b"RustDesk update metadata v1\n" + meta_bytes
+          signature = key.sign(signed)
+          key.public_key().verify(signature, signed)  # 自己先验一遍，验不过会直接报错
+          sig_doc = {
+              "schema_version": 1,
+              "algorithm": "ed25519",
+              "key_id": "zydesk-ed25519-1",
+              "signature": base64.b64encode(signature).decode("ascii"),
+          }
+          latest = {"url": f"{base}rustdesk/rustdesk/releases/tag/{version}"}
+
+          out = pathlib.Path("output")
+          (out / "rustdesk-update.json").write_bytes(meta_bytes)
+          (out / "rustdesk-update.json.sig").write_bytes((json.dumps(sig_doc, indent=2) + "\n").encode("ascii"))
+          (out / "latest.json").write_bytes((json.dumps(latest) + "\n").encode("ascii"))
+          print(f"升级文件已生成：版本 {version}，安装包 {len(data)} 字节")
+          summary.write(f"- 升级文件：已生成（版本 `{version}`，和 exe 一起在下载的压缩包里）\n")
+
       - name: Upload result
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ env.ARTIFACT_NAME }}
-          path: ./output/*.exe
+          path: ./output/*
           if-no-files-found: error
