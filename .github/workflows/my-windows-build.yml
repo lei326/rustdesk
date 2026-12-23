@@ -9,10 +9,10 @@
 # 这个文件只是把官方 flutter-build.yml 里“Windows x64”那一段单独拿出来，
 # 去掉了签名、MSI 和其他平台，并在编译前加了“应用自定义设置”“改代码”“换图标”几步。
 #
-# 脚本版本 6（2026-12-23）。填了软件名字时，除了改名、内置服务器、换图标，还会：
+# 脚本版本 7（2026-12-23）。填了软件名字时，除了改名、内置服务器、换图标，还会：
 #   - 把默认显示方式改成“适应窗口”
 #   - 运行同一个目录里的 zydesk_ui.py，把软件改成自己的样子
-#     （新的主界面、设备改名、青绿色主色、“关于”页的“开源许可”入口、开关不再重开窗口）
+#     （新的主界面、设备改名、青绿色主色、重做的“关于”页和安装界面、开关不再重开窗口）
 #   - 正式编译之前，先用几分钟检查界面代码有没有写错（“检查界面代码”那一步），
 #     有错就马上停下并把错误列出来，不用等四十多分钟
 #   - （版本 5）给每次编译一个自己的版本号（1.0.x，自动加一），显示在“关于”页和文件名里
@@ -24,6 +24,11 @@
 #   - （版本 6）成品分成两份，不再混在一个压缩包里：
 #     安装包固定叫“软件名字.exe”，不带版本号，下载下来直接就是它；
 #     带版本号的同一个 exe 和三个升级文件另外打成一包（server-update-版本号），只在发布在线更新时用。
+#   - （版本 7）程序目录里多放两个文件，安装后在安装目录里能看到：
+#     LICENSE.txt（许可证全文）和 NOTICE.txt（开源软件声明：基于哪个开源软件、源代码在哪里）。
+#   - （版本 7）运行时多一个勾选项：“关于”页显不显示“开源软件声明”这个小链接。默认显示。
+#     取消勾选后界面上不再有这个入口，声明只随上面两个文件和安装界面的协议链接提供。
+#     需要配套的 zydesk_ui.py 是版本 6 或更新的。
 # 不填软件名字时，以上都不做，编出来的就是官方原版。
 # 需要两个文件都在 .github/workflows/ 目录里：my-windows-build.yml 和 zydesk_ui.py。
 # 依据的官方版本：rustdesk/rustdesk 提交 0d0ed8b3ebaffb79f996c24dd583f84fc1c8ce37（1.5.5）。
@@ -55,6 +60,11 @@ on:
         type: string
         required: false
         default: ""
+      about_oss:
+        description: "“关于”页最下面显示“开源软件声明”小链接（建议保留）"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -103,6 +113,9 @@ jobs:
               inputs = json.load(f).get("inputs") or {}
           name = (inputs.get("app_name") or "").strip()
           run = "1" if name and name.lower() != "rustdesk" else "0"
+          # 勾选项在这里读到的可能是 true/false，也可能是 "true"/"false"；没有这一项就当作勾上了
+          oss = inputs.get("about_oss")
+          about_oss = "0" if str(oss).strip().lower() in ("false", "0", "no", "off") else "1"
 
           # 这一步一开始就把“这次带不带自动升级”写在运行页面下方，不用等编完才知道
           if run == "1":
@@ -129,17 +142,24 @@ jobs:
           if run == "1" and not os.path.isfile(".github/workflows/zydesk_ui.py"):
               print("::error::找不到 .github/workflows/zydesk_ui.py。请把 zydesk_ui.py 也上传到仓库的 .github/workflows/ 目录（和 my-windows-build.yml 放在一起）")
               sys.exit(1)
-          # 两个文件要配套：这一版编译脚本需要版本 2 或更新的 zydesk_ui.py
+          # 两个文件要配套：这一版编译脚本需要版本 6 或更新的 zydesk_ui.py
           if run == "1":
               ui_text = open(".github/workflows/zydesk_ui.py", encoding="utf-8", errors="replace").read()
               v = re.search(r'^UI_VERSION = "([0-9]+)"', ui_text, re.M)
-              if not v or int(v.group(1)) < 2:
+              if not v or int(v.group(1)) < 6:
                   print("::error::仓库里的 zydesk_ui.py 是旧版本，和这个编译脚本不配套。请把新的 zydesk_ui.py 也上传到 .github/workflows/ 目录（覆盖旧的）")
+                  sys.exit(1)
+          # 许可证全文要随软件一起放进安装目录（编译快结束时才用到）。缺了它不要等编完才报错，这里先查
+          if run == "1":
+              lic = open("LICENCE", encoding="utf-8", errors="replace").read() if os.path.isfile("LICENCE") else ""
+              if "GNU AFFERO GENERAL PUBLIC LICENSE" not in lic:
+                  print("::error::仓库根目录里没有 LICENCE 文件，或者它不是官方仓库自带的那份许可证全文。请从官方仓库 rustdesk/rustdesk 把这个文件补回来")
                   sys.exit(1)
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"run={run}\n")
               f.write(f"flutter={m.group(1)}\n")
+              f.write(f"about_oss={about_oss}\n")
           print("run =", run, "| flutter =", m.group(1))
           if run == "0":
               print("没有填软件名字：不改界面，所以没有东西要检查。")
@@ -170,6 +190,7 @@ jobs:
         env:
           PYTHONUTF8: "1"
           ZY_VERSION: "0.0.1"
+          ZY_ABOUT_OSS: ${{ steps.plan.outputs.about_oss }}
         run: python3 .github/workflows/zydesk_ui.py
 
       - name: Analyze the changed code
@@ -308,6 +329,8 @@ jobs:
           server = (inputs.get("server") or "").strip()
           key = (inputs.get("key") or "").strip()
           my_version = (inputs.get("version") or "").strip()
+          # 勾选项在这里读到的可能是 true/false，也可能是 "true"/"false"；没有这一项就当作勾上了
+          about_oss = "0" if str(inputs.get("about_oss")).strip().lower() in ("false", "0", "no", "off") else "1"
           version = os.environ["VERSION"]
           for hidden in (server, key):
               if hidden:
@@ -333,7 +356,7 @@ jobs:
               if not 0 < run_number < 100000:
                   fail("读不到运行编号（GITHUB_RUN_NUMBER），请在 version 一栏手动填一个版本号")
               my_version = f"1.{run_number // 100}.{run_number % 100}"
-          # 源代码地址 = 这个仓库本身的地址，显示在“关于 -> 开源许可”里（开源许可证要求让用户能找到源代码）
+          # 源代码地址 = 这个仓库本身的地址，写在开源软件声明里（开源许可证要求让用户能找到源代码）
           source_url = ""
           if name:
               repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
@@ -388,6 +411,8 @@ jobs:
               "ZY_VERSION": my_version,
               # 发布在线更新用的那一包的名字
               "UPDATE_PKG": f"server-update-{my_version}",
+              # “关于”页显不显示“开源软件声明”入口（zydesk_ui.py 读它）
+              "ZY_ABOUT_OSS": about_oss,
           }
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
               for k, v in values.items():
@@ -396,12 +421,12 @@ jobs:
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write("## 这次编译的设置\n\n")
-              f.write("- 编译脚本版本：6\n")
+              f.write("- 编译脚本版本：7\n")
               f.write(f"- 软件名字：`{base}`" + ("" if name else "（没有改名）") + "\n")
               f.write("- 内置服务器：已内置（地址不在这里显示）\n" if server else "- 内置服务器：没有内置（使用官方公共服务器）\n")
               if name:
                   f.write("- 默认显示方式：适应窗口\n")
-                  f.write(f"- “关于 -> 开源许可”里的源代码地址：{source_url}\n")
+                  f.write(f"- 开源软件声明里的源代码地址：{source_url}\n")
               f.write(f"- 官方内核版本：`{version}`\n")
               if name:
                   f.write(f"- 安装包的文件名：`{values['APP_EXE']}`\n")
@@ -688,6 +713,88 @@ jobs:
         with:
           name: topmostwindow-artifacts-x64
           path: "./rustdesk"
+
+      # 把许可证全文和开源软件声明放进程序目录，安装后在安装目录里能看到这两个文件。
+      # 开源许可证要求这些内容跟着软件走：许可证全文、不提供担保的说明、基于哪个开源软件、
+      # 改过并且是哪天改的、源代码在哪里。
+      - name: Add licence and notice files
+        if: ${{ env.CUSTOM_BRAND == '1' }}
+        shell: python
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          import datetime, os, pathlib, re, sys
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          out = pathlib.Path("rustdesk")
+          if not out.is_dir():
+              fail("找不到编译好的程序目录 rustdesk（编译脚本内部错误）")
+          licence = pathlib.Path("LICENCE")
+          if not licence.is_file():
+              fail("仓库根目录里没有 LICENCE 文件（官方仓库自带的许可证全文）。请从官方仓库把这个文件补回来")
+          text = licence.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+          if "GNU AFFERO GENERAL PUBLIC LICENSE" not in text:
+              fail("仓库根目录的 LICENCE 文件不是 GNU AGPL 许可证全文，没法随软件提供")
+
+          name = os.environ["APP_EXE"][:-4]
+          zy_version = os.environ["ZY_VERSION"]
+          version = os.environ["VERSION"]
+          repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+          sha = (os.environ.get("GITHUB_SHA") or "").strip()
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}", repo):
+              fail("读不到仓库名（GITHUB_REPOSITORY），没法写出源代码地址")
+          source_url = f"https://github.com/{repo}"
+          exact = f"{source_url}/tree/{sha}" if re.fullmatch(r"[0-9a-f]{40}", sha) else source_url
+          now = datetime.datetime.now(datetime.timezone.utc)
+          day = now.strftime("%Y-%m-%d")
+          lines = [
+              f"{name} 开源软件声明",
+              "========================================",
+              "",
+              f"{name} {zy_version} 基于开源软件 RustDesk {version} 修改而成。",
+              f"本修改版本的构建日期：{day}（UTC）。",
+              "",
+              "RustDesk",
+              f"  Copyright © {now.year} Purslane Tech Pte. Ltd.",
+              "  https://github.com/rustdesk/rustdesk",
+              "",
+              f"{name} 和 RustDesk 一样，按 GNU Affero 通用公共许可证第 3 版（GNU AGPL-3.0）发布，",
+              "不提供任何担保。你可以按该许可证的条款使用、修改和再分发本软件。",
+              "许可证全文见同一文件夹里的 LICENSE.txt。",
+              "",
+              "本软件（修改后的版本）的完整源代码：",
+              f"  {source_url}",
+              "这一版对应的源代码：",
+              f"  {exact}",
+              "",
+              "----------------------------------------",
+              "",
+              f"{name} {zy_version} is a modified version of RustDesk {version}",
+              f"(modified version built on {day}, UTC).",
+              "",
+              f"RustDesk: Copyright (C) {now.year} Purslane Tech Pte. Ltd.",
+              "https://github.com/rustdesk/rustdesk",
+              "",
+              "This program is free software: you can redistribute it and/or modify it under",
+              "the terms of the GNU Affero General Public License, version 3. It is distributed",
+              "WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or",
+              "FITNESS FOR A PARTICULAR PURPOSE. See LICENSE.txt in this folder for the full text.",
+              "",
+              "Complete corresponding source code of this modified version:",
+              f"  {source_url}",
+              "Source code of this build:",
+              f"  {exact}",
+              "",
+          ]
+          # 记事本直接打开不乱码：UTF-8 带标记、Windows 换行
+          (out / "NOTICE.txt").write_bytes(("\ufeff" + "\r\n".join(lines)).encode("utf-8"))
+          (out / "LICENSE.txt").write_bytes(text.replace("\n", "\r\n").encode("utf-8"))
+          print(f"wrote {out / 'NOTICE.txt'} and {out / 'LICENSE.txt'}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("- 程序目录里已放入 `LICENSE.txt`（许可证全文）和 `NOTICE.txt`（开源软件声明）\n")
 
       # 把整个程序目录压成一个双击就能用的 exe
       - name: Pack into a single exe

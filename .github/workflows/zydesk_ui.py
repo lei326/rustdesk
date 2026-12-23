@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 改动脚本（版本 5）。
+"""ZyDesk 改动脚本（版本 6）。
 
 编译时由 my-windows-build.yml 调用，直接修改官方源码：
   1. 主色从蓝色改成青绿色
   2. 主界面换成新布局：左侧菜单 + “本设备”卡片 + “远程控制设备”卡片 + 设备列表
   3. 设备卡片上加一个小铅笔，可以给设备随便起备注名
-  4. “关于”页：开源说明收进“开源许可”入口，点开才显示
+  4. “关于”页：开源说明收进一个入口，点开才显示（版本 6 起见第 15 条）
   5. 主窗口最小 900x600（新布局需要更宽的窗口）
   6. 新界面文字的中文翻译
   7. （版本 2）“允许远程本设备”开关：后台服务在运行时只是暂停/恢复，
@@ -31,13 +31,23 @@
  12. （版本 5）安装流程改成常见的样子：
      - 双击下载的 exe：没装过 -> 直接进入安装界面；装的是旧版 -> 进入安装界面（按钮是
        “立即更新”）；装的是同一版或更新的 -> 直接打开已安装的那一份
-     - 安装界面：图标、名字、版本号、一个主按钮；“自定义安装”里才是安装位置和快捷方式；
-       旁边是“免安装运行”
+     - 安装界面：图标、名字、版本号、一个主按钮，旁边是“免安装运行”
+       （版本 6 起安装位置直接显示在界面上，见第 14 条）
      - 在系统的权限确认框里点了“否”、或者安装没成功，会回到安装界面，不再直接消失
      - “程序和功能”里显示的版本号改成自己的版本号；系统提示框的标题改成软件自己的名字
  13. （版本 5）全套用语换成行业里通用的说法：本设备、设备代码、临时密码、安全密码、
      允许远程本设备、远程控制设备、连接、最近连接、隐私屏、立即更新、暂不更新……
      升级/更新统一叫“更新”。空列表不再显示哭脸图标
+ 14. （版本 6）安装界面分成三步，和常见的安装程序一样：
+     - 第一步：安装位置（直接显示，可以更改）、快捷方式选项、“立即安装”
+     - 第二步：正在安装（进度条）
+     - 第三步：安装完成，显示装到了哪个文件夹，可以“打开安装位置”，点“立即体验”才打开软件
+ 15. （版本 6）“关于”页重做：图标、名字、版本号、“检查更新”按钮；
+     “开源软件声明”和“技术信息”（构建日期、指纹、设备代码）放在页面最下面的小字链接里。
+     “开源软件声明”这个入口可以在编译时选择不显示（环境变量 ZY_ABOUT_OSS=0），
+     那时这些声明只随安装目录里的 LICENSE.txt / NOTICE.txt 和安装界面的协议链接提供
+ 16. （版本 6）设置不再是标题栏上的第二个标签页，而是主窗口左侧菜单“设置”对应的一页；
+     设置 -> 常规 里可以开关“启动时检查软件更新”
 
 每一处都是“找到原文 -> 换成新文”。原文找不到、或者次数不对时，脚本会报错停下，
 不会编出改了一半的东西。它只改这次编译用的临时副本，不改仓库里的源码。
@@ -46,6 +56,7 @@
   GITHUB_REPOSITORY   仓库名，用来生成源代码地址
   ZY_VERSION          这次编译的版本号，如 1.0.12
   ZY_UPDATE_PUBKEY    升级签名钥匙的“公开部分”（64 位十六进制）；没有就不启用自动升级
+  ZY_ABOUT_OSS        “关于”页显不显示“开源软件声明”入口：1 显示（默认），0 不显示
 
 本文件和它改出来的界面代码一样，按 GNU AGPL-3.0 许可发布。
 """
@@ -53,7 +64,7 @@ import os
 import re
 import sys
 
-UI_VERSION = "5"
+UI_VERSION = "6"
 
 ROOT = os.environ.get("ZY_ROOT", ".")
 
@@ -82,6 +93,8 @@ INSTALL = "flutter/lib/desktop/pages/install_page.dart"
 UPDPROG = "flutter/lib/desktop/widgets/update_progress.dart"
 PEERSVIEW = "flutter/lib/common/widgets/peers_view.dart"
 RUNNER = "flutter/windows/runner/main.cpp"
+TABPAGE = "flutter/lib/desktop/pages/desktop_tab_page.dart"
+RS_FFI = "src/flutter_ffi.rs"
 
 PATCHES = []
 
@@ -148,8 +161,12 @@ patch(HOME, "主界面：新增状态变量", r"""  bool isCardClosed = false;
   final RxBool _editHover = false.obs;
 """, r"""  bool isCardClosed = false;
 
-  // ZyDesk: 0 remote control, 1 device list, 2 membership.
+  // ZyDesk: 0 remote control, 1 device list, 2 membership, 3 settings.
   int _zyNav = 0;
+  // The settings page to open first when "Settings" is shown.
+  SettingsTabKey _zySettingsTab = SettingsTabKey.general;
+  // The home page that is on screen, for DesktopHomePage.zyShowSettings().
+  static _DesktopHomePageState? _zyCurrent;
   final RxBool _zyShowPwd = false.obs;
   // ZyDesk: "new version" popup, shown once per start.
   Worker? _zyUpdateWorker;
@@ -161,6 +178,7 @@ patch(HOME, "主界面：新增状态变量", r"""  bool isCardClosed = false;
 patch(HOME, "主界面：启动时留意有没有新版本", r"""    super.initState();
     _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
 """, r"""    super.initState();
+    _zyCurrent = this;
     _zyUpdateWorker = ever<String>(stateGlobal.updateUrl, (String url) {
       _zyPromptUpdate(url);
     });
@@ -174,6 +192,9 @@ patch(HOME, "主界面：关闭时停止留意", r"""    _uniLinksSubscription?.
     Get.delete<RxBool>(tag: 'stop-service');
 """, r"""    _uniLinksSubscription?.cancel();
     _zyUpdateWorker?.dispose();
+    if (_zyCurrent == this) {
+      _zyCurrent = null;
+    }
     Get.delete<RxBool>(tag: 'stop-service');
 """)
 
@@ -263,7 +284,7 @@ patch(HOME, "主界面：新布局的代码", r"""  buildRightPane(BuildContext 
               // The connection page stays mounted: it owns the window
               // listener and the remote ID controllers.
               Offstage(
-                offstage: _zyNav == 2,
+                offstage: _zyNav >= 2,
                 child: Container(
                   color: Theme.of(context).scaffoldBackgroundColor,
                   child: ConnectionPage(
@@ -273,6 +294,12 @@ patch(HOME, "主界面：新布局的代码", r"""  buildRightPane(BuildContext 
                 ),
               ),
               if (_zyNav == 2) buildZyVipPage(context),
+              // The settings are a page of the main window, not a second tab.
+              if (_zyNav == 3)
+                DesktopSettingPage(
+                  key: const ValueKey('zy-settings'),
+                  initialTabkey: _zySettingsTab,
+                ),
             ],
           ),
         ),
@@ -624,28 +651,19 @@ patch(HOME, "主界面：新布局的代码", r"""  buildRightPane(BuildContext 
       return;
     }
     _zyUpdatePrompted = true;
-    final String newVersion = bind.mainGetNewVersion();
-    // The offered version is the version of this window's own code: then the
-    // other half of the program is older, because an earlier update could not
-    // replace every file. Say that instead of "1.0.6 -> 1.0.6"; updating again
-    // completes it.
-    final bool repair = newVersion == kZyVersion;
-    msgBoxCommon(
-        gFFI.dialogManager,
-        repair ? 'Repair installation' : 'New version available',
-        Text(repair
-            ? translate(
-                'The last update did not finish and some program files are still the old version. Update again to repair.')
-            : '${translate('Current version')} $kZyVersion\n${translate('New version')} $newVersion'),
-        [
-          dialogButton('Later', isOutline: true, onPressed: () {
-            gFFI.dialogManager.dismissAll();
-          }),
-          dialogButton('Update now', onPressed: () {
-            gFFI.dialogManager.dismissAll();
-            handleUpdate(url);
-          }),
-        ]);
+    zyShowUpdatePrompt(url);
+  }
+
+  /// ZyDesk: show the settings inside the main window (the last entry of the
+  /// side bar). Everything that opens the settings ends up here, through
+  /// DesktopTabPage.onAddSetting and DesktopHomePage.zyShowSettings.
+  void _zyOpenSettings(SettingsTabKey page) {
+    setState(() {
+      if (_zyNav != 3) {
+        _zySettingsTab = page;
+      }
+      _zyNav = 3;
+    });
   }
 
   Widget buildZyVipPage(BuildContext context) {
@@ -677,6 +695,87 @@ patch(HOME, "主界面：新布局的代码", r"""  buildRightPane(BuildContext 
 """)
 
 # ---------------------------------------------------------------- 4. 连接页
+
+patch(HOME, "主界面：设置显示在主窗口里（入口）", r"""class DesktopHomePage extends StatefulWidget {
+  const DesktopHomePage({Key? key}) : super(key: key);
+
+  @override
+  State<DesktopHomePage> createState() => _DesktopHomePageState();
+}
+""", r"""class DesktopHomePage extends StatefulWidget {
+  const DesktopHomePage({Key? key}) : super(key: key);
+
+  @override
+  State<DesktopHomePage> createState() => _DesktopHomePageState();
+
+  /// ZyDesk: the settings are a page of the main window. Returns false when
+  /// the home page cannot show them; then they open in a tab, as before.
+  static bool zyShowSettings(SettingsTabKey page) {
+    final state = _DesktopHomePageState._zyCurrent;
+    if (state == null ||
+        !state.mounted ||
+        bind.isIncomingOnly() ||
+        bind.isOutgoingOnly()) {
+      return false;
+    }
+    state._zyOpenSettings(page);
+    return true;
+  }
+}
+""")
+
+patch(HOME, "主界面：“发现新版本”提示（主界面和“关于”页共用）", r"""void setPasswordDialog({VoidCallback? notEmptyCallback}) async {
+""", r"""/// ZyDesk: the "new version" prompt. The home page shows it once per start, and
+/// "Check for updates" on the About page shows it on request. The tag makes sure
+/// there is never more than one of them on screen.
+void zyShowUpdatePrompt(String url) {
+  if (url.isEmpty) {
+    return;
+  }
+  const String tag = 'zy-update-prompt';
+  final String newVersion = bind.mainGetNewVersion();
+  // The offered version is the version of this window's own code: then the
+  // other half of the program is older, because an earlier update could not
+  // replace every file. Say that instead of "1.0.6 -> 1.0.6"; updating again
+  // completes it.
+  final bool repair = newVersion == kZyVersion;
+  gFFI.dialogManager.dismissByTag(tag);
+  gFFI.dialogManager.show((setState, close, context) {
+    return CustomAlertDialog(
+      title: Text(
+        translate(repair ? 'Repair installation' : 'New version available'),
+        style: const TextStyle(fontSize: 21),
+      ),
+      content: Text(repair
+          ? translate(
+              'The last update did not finish and some program files are still the old version. Update again to repair.')
+          : '${translate('Current version')} $kZyVersion\n${translate('New version')} $newVersion'),
+      actions: [
+        dialogButton('Later', isOutline: true, onPressed: close),
+        dialogButton('Update now', onPressed: () {
+          close();
+          handleUpdate(url);
+        }),
+      ],
+      onCancel: close,
+    );
+  }, tag: tag);
+}
+
+void setPasswordDialog({VoidCallback? notEmptyCallback}) async {
+""")
+
+patch(TABPAGE, "设置显示在主窗口里，不再另开一个标签页", r"""  static void onAddSetting(
+      {SettingsTabKey initialPage = SettingsTabKey.general}) {
+    try {
+""", r"""  static void onAddSetting(
+      {SettingsTabKey initialPage = SettingsTabKey.general}) {
+    // ZyDesk: the settings are a page of the main window, not a second tab.
+    if (DesktopHomePage.zyShowSettings(initialPage)) {
+      return;
+    }
+    try {
+""")
 
 patch(CONN, "连接页：可以放“这台电脑”卡片", r"""class ConnectionPage extends StatefulWidget {
   const ConnectionPage({Key? key}) : super(key: key);
@@ -986,7 +1085,53 @@ patch(CARD, "设备卡片：把“改名字”接上", r"""      connect: (Build
 
 # ---------------------------------------------------------------- 6. “关于”页
 
-patch(SETTING, "关于页：开源许可入口", r"""              InkWell(
+patch(SETTING, "关于页：重做（检查更新、开源软件声明、技术信息）", r"""class _AboutState extends State<_About> {
+  @override
+  Widget build(BuildContext context) {
+    return futureBuilder(future: () async {
+      final license = await bind.mainGetLicense();
+      final version = await bind.mainGetVersion();
+      final buildDate = await bind.mainGetBuildDate();
+      final fingerprint = await bind.mainGetFingerprint();
+      final myId = await bind.mainGetMyId();
+      return {
+        'license': license,
+        'version': version,
+        'buildDate': buildDate,
+        'fingerprint': fingerprint,
+        'myId': myId
+      };
+    }(), hasData: (data) {
+      final license = data['license'].toString();
+      final version = data['version'].toString();
+      final buildDate = data['buildDate'].toString();
+      final fingerprint = data['fingerprint'].toString();
+      final myId = data['myId'].toString();
+      const linkStyle = TextStyle(decoration: TextDecoration.underline);
+      final scrollController = ScrollController();
+      return SingleChildScrollView(
+        controller: scrollController,
+        child: _Card(title: translate('About RustDesk'), children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const SizedBox(
+                height: 8.0,
+              ),
+              SelectionArea(
+                  child: Text('${translate('Version')}: $version')
+                      .marginSymmetric(vertical: 4.0)),
+              SelectionArea(
+                  child: Text('${translate('Build Date')}: $buildDate')
+                      .marginSymmetric(vertical: 4.0)),
+              if (!isWeb)
+                SelectionArea(
+                    child: Text('${translate('Fingerprint')}: $fingerprint')
+                        .marginSymmetric(vertical: 4.0)),
+              SelectionArea(
+                  child: Text('${translate('ID')}: $myId')
+                      .marginSymmetric(vertical: 4.0)),
+              InkWell(
                   onTap: () {
                     launchUrlString('https://rustdesk.com/privacy.html');
                   },
@@ -1031,40 +1176,86 @@ patch(SETTING, "关于页：开源许可入口", r"""              InkWell(
               ).marginSymmetric(vertical: 4.0)
             ],
           ).marginOnly(left: _kContentHMargin)
-""", r"""              if (license.isNotEmpty)
-                SelectionArea(child: Text(license))
-                    .marginSymmetric(vertical: 4.0),
-              InkWell(
-                onTap: () {
-                  _zyShowLicenses(version);
-                },
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      translate('Open-source licenses'),
-                      style: linkStyle,
-                    ),
-                    const Icon(Icons.chevron_right, size: 18),
-                  ],
-                ).marginSymmetric(vertical: 4.0),
-              ),
-            ],
-          ).marginOnly(left: _kContentHMargin)
-""")
+        ]),
+      );
+    });
+  }
+}
 
-patch(SETTING, "关于页：开源许可弹窗", r"""class _AboutState extends State<_About> {
-  @override
-  Widget build(BuildContext context) {
 """, r"""class _AboutState extends State<_About> {
-  /// ZyDesk: the notices the licence asks for, one click away.
-  void _zyShowLicenses(String coreVersion) {
-    final appName = bind.mainGetAppNameSync();
+  // ZyDesk: what "Check for updates" last reported: '' (nothing yet),
+  // 'checking', 'latest', 'error', 'portable' or 'off'.
+  static const _zyCheckedEvent = 'zy_update_checked';
+  final RxString _zyCheck = ''.obs;
+  Timer? _zyCheckTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    platformFFI.registerEventHandler(_zyCheckedEvent, _zyCheckedEvent,
+        (Map<String, dynamic> evt) async {
+      _zyCheckTimer?.cancel();
+      final status = evt['status'];
+      final url = evt['url'];
+      if (status == 'new' && url is String && url.isNotEmpty) {
+        _zyCheck.value = '';
+        zyShowUpdatePrompt(url);
+      } else if (status is String && status != 'new') {
+        _zyCheck.value = status;
+      } else {
+        _zyCheck.value = 'error';
+      }
+    }, replace: true);
+  }
+
+  @override
+  void dispose() {
+    _zyCheckTimer?.cancel();
+    platformFFI.unregisterEventHandler(_zyCheckedEvent, _zyCheckedEvent);
+    super.dispose();
+  }
+
+  /// "Check for updates": the answer comes back as a 'zy_update_checked' event.
+  void _zyCheckUpdate() {
+    if (_zyCheck.value == 'checking') {
+      return;
+    }
+    _zyCheck.value = 'checking';
+    _zyCheckTimer?.cancel();
+    _zyCheckTimer = Timer(const Duration(seconds: 40), () {
+      if (_zyCheck.value == 'checking') {
+        _zyCheck.value = 'error';
+      }
+    });
+    bind.mainSetCommon(key: 'zy-check-update', value: '');
+  }
+
+  String _zyCheckText(String status) {
+    switch (status) {
+      case 'checking':
+        return translate('Checking for updates...');
+      case 'latest':
+        return translate('You are using the latest version.');
+      case 'error':
+        return translate(
+            'Could not check for updates. Please check your network and try again.');
+      case 'portable':
+        return translate(
+            'Online update is available in the installed version only.');
+      case 'off':
+        return translate('Online update is not enabled in this build.');
+      default:
+        return '';
+    }
+  }
+
+  /// The notices the licence asks for, one click away.
+  void _zyShowLicenses(String coreVersion, String buildDate) {
     const sourceUrl = '__ZY_SOURCE_URL__';
     const licenseUrl = 'https://www.gnu.org/licenses/agpl-3.0.html';
     msgBoxCommon(
         gFFI.dialogManager,
-        'Open-source licenses',
+        'Open-source notices',
         SelectionArea(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1072,6 +1263,8 @@ patch(SETTING, "关于页：开源许可弹窗", r"""class _AboutState extends S
             children: [
               Text(
                   '$appName ${translate('is based on the open-source software')} RustDesk $coreVersion ${translate('with modifications.')}'),
+              const SizedBox(height: 4),
+              Text('${translate('Modified version, built on')} $buildDate'),
               const SizedBox(height: 8),
               Text(
                   'RustDesk: Copyright \u00A9 ${DateTime.now().toString().substring(0, 4)} Purslane Tech Pte. Ltd.'),
@@ -1096,12 +1289,174 @@ patch(SETTING, "关于页：开源许可弹窗", r"""class _AboutState extends S
         ]);
   }
 
+  /// Details that only matter when something has to be looked into.
+  void _zyShowTechInfo(
+      String buildDate, String fingerprint, String myId, String license) {
+    msgBoxCommon(
+        gFFI.dialogManager,
+        'Technical information',
+        SelectionArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('${translate('Version')}: $kZyVersion'),
+              const SizedBox(height: 6),
+              Text('${translate('Build Date')}: $buildDate'),
+              const SizedBox(height: 6),
+              Text('${translate('ID')}: $myId'),
+              const SizedBox(height: 6),
+              Text('${translate('Fingerprint')}: $fingerprint'),
+              if (license.isNotEmpty) const SizedBox(height: 6),
+              if (license.isNotEmpty) Text(license),
+            ],
+          ),
+        ),
+        [
+          dialogButton('Close', onPressed: () {
+            gFFI.dialogManager.dismissAll();
+          }),
+        ]);
+  }
+
+  Widget _zyLink(BuildContext context, String label, VoidCallback onTap) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(4),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+        child: Text(
+          translate(label),
+          style: TextStyle(fontSize: 13, color: MyTheme.zyAccent(context)),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    return futureBuilder(future: () async {
+      final license = await bind.mainGetLicense();
+      final version = await bind.mainGetVersion();
+      final buildDate = await bind.mainGetBuildDate();
+      final fingerprint = await bind.mainGetFingerprint();
+      final myId = await bind.mainGetMyId();
+      return {
+        'license': license,
+        'version': version,
+        'buildDate': buildDate,
+        'fingerprint': fingerprint,
+        'myId': myId
+      };
+    }(), hasData: (data) {
+      final license = data['license'].toString();
+      final version = data['version'].toString();
+      final buildDate = data['buildDate'].toString();
+      final fingerprint = data['fingerprint'].toString();
+      final myId = data['myId'].toString();
+      final Color? zyText = Theme.of(context).textTheme.titleLarge?.color;
+      final TextStyle zySmall =
+          TextStyle(fontSize: 13, color: zyText?.withOpacity(0.6));
+      final scrollController = ScrollController();
+      return SingleChildScrollView(
+        controller: scrollController,
+        child: _Card(title: translate('About RustDesk'), children: [
+          // ZyDesk: logo, name, version and "Check for updates" in the middle;
+          // everything else is one click away at the bottom.
+          SizedBox(
+            width: double.infinity,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                const SizedBox(height: 12),
+                loadIcon(64),
+                const SizedBox(height: 10),
+                Text(appName,
+                    style: const TextStyle(
+                        fontSize: 22, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 4),
+                SelectionArea(
+                    child: Text('${translate('Version')} $kZyVersion',
+                        style: zySmall)),
+                const SizedBox(height: 16),
+                Obx(() => SizedBox(
+                      height: 36,
+                      child: ElevatedButton(
+                        onPressed: _zyCheck.value == 'checking'
+                            ? null
+                            : _zyCheckUpdate,
+                        child: Text(translate('Check for updates')),
+                      ),
+                    )),
+                const SizedBox(height: 8),
+                Obx(() => SizedBox(
+                      height: 20,
+                      child: Text(
+                        _zyCheckText(_zyCheck.value),
+                        textAlign: TextAlign.center,
+                        overflow: TextOverflow.ellipsis,
+                        style: zySmall,
+                      ),
+                    )),
+                const SizedBox(height: 12),
+                const Divider(height: 1),
+                const SizedBox(height: 6),
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (_kZyAboutOssLink)
+                      _zyLink(context, 'Open-source notices', () {
+                        _zyShowLicenses(version, buildDate);
+                      }),
+                    _zyLink(context, 'Technical information', () {
+                      _zyShowTechInfo(buildDate, fingerprint, myId, license);
+                    }),
+                  ],
+                ),
+              ],
+            ),
+          ).marginOnly(left: _kContentHMargin)
+        ]),
+      );
+    });
+  }
+}
+
 """)
 
-patch(SETTING, "关于页：显示自己的版本号", r"""                  child: Text('${translate('Version')}: $version')
-""", r"""                  child: Text('${translate('Version')}: $kZyVersion')
+patch(SETTING, "设置页：左边的分类窄一些；“开源软件声明”入口显不显示", r"""const double _kTabWidth = 200;
+""", r"""// ZyDesk: the settings sit next to the main window's side bar now.
+const double _kTabWidth = 160;
+// ZyDesk: whether the About page links to the open-source notices
+// (set at build time).
+const bool _kZyAboutOssLink = __ZY_ABOUT_OSS__;
+""")
+
+patch(SETTING, "设置页：左边的分类和右边的内容用同一种底色（主窗口里只有一条侧栏）", r"""    return Scaffold(
+      backgroundColor: Theme.of(context).colorScheme.background,
+      body: _buildBlock(
+        children: <Widget>[
+          SizedBox(
+            width: _kTabWidth,
+""", r"""    return Scaffold(
+      // ZyDesk: the settings are shown next to the main window's side bar; their
+      // own list of categories takes the colour of the page, not of a second side bar.
+      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+      body: _buildBlock(
+        children: <Widget>[
+          SizedBox(
+            width: _kTabWidth,
+""")
+
+patch(SETTING, "设置页：可以开关“启动时检查软件更新”", r"""      if (!isWeb && !bind.isCustomClient())
+        _OptionCheckBox(
+          context,
+          'Check for software update on startup',
+""", r"""      if (!isWeb)
+        _OptionCheckBox(
+          context,
+          'Check for software update on startup',
 """)
 
 patch(SETTING, "设置页：暂不提供“后台静默自动更新”这个选项", r"""    final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||
@@ -1538,6 +1893,55 @@ pub(crate) fn zy_wants_setup() -> bool {
     !crate::platform::is_installed() || crate::ui_interface::is_installed_lower_version()
 }
 
+/// ZyDesk: "Check for updates" on the About page. Unlike the check at start-up it
+/// always answers: the window gets a `zy_update_checked` event whose `status` is
+/// "new" (with the `url`), "latest", "error" (the server could not be asked),
+/// "portable" (this copy is not the installed program) or "off" (no update channel).
+pub fn zy_check_update_manual() {
+    std::thread::spawn(|| {
+        let status = zy_manual_update_status();
+        log::info!("Manual update check: {}", status);
+        #[cfg(feature = "flutter")]
+        {
+            let url = if status == "new" {
+                SOFTWARE_UPDATE_URL.lock().unwrap().clone()
+            } else {
+                String::new()
+            };
+            let mut m = HashMap::new();
+            m.insert("name", "zy_update_checked");
+            m.insert("status", status);
+            m.insert("url", &url);
+            if let Ok(data) = serde_json::to_string(&m) {
+                let _ = crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, data);
+            }
+        }
+    });
+}
+
+fn zy_manual_update_status() -> &'static str {
+    if zy_update_base().is_none() {
+        return "off";
+    }
+    #[cfg(target_os = "windows")]
+    if !zy_is_installed_copy() {
+        return "portable";
+    }
+    match do_check_software_update() {
+        Ok(()) => {
+            if SOFTWARE_UPDATE_URL.lock().unwrap().is_empty() {
+                "latest"
+            } else {
+                "new"
+            }
+        }
+        Err(err) => {
+            log::warn!("Manual update check failed: {}", err);
+            "error"
+        }
+    }
+}
+
 pub fn check_software_update() {
     // ZyDesk: renamed builds check too, against our own update server.
     if zy_update_base().is_none() {
@@ -1689,13 +2093,32 @@ patch(RS_MAIN, "没装过或装的是旧版时，双击下载的 exe 直接进�
     let click_setup = cfg!(windows) && args.is_empty() && crate::common::is_setup(&arg_exe);
 """)
 
-patch(RS_UI, "安装：点了“否”或安装没成功时，回到安装界面", r"""#[inline]
+patch(RS_UI, "安装：三步流程（失败回到第一步，成功显示“安装完成”，点“立即体验”才打开软件）", r"""#[inline]
 pub fn install_me(_options: String, _path: String, _silent: bool, _debug: bool) {
-""", r"""/// ZyDesk: tell the setup window that the installation did not go through.
+    #[cfg(windows)]
+    std::thread::spawn(move || {
+        if let Err(err) = crate::platform::windows::install_me(&_options, _path, _silent, _debug) {
+            log::error!("Installation failed: {err:#}");
+            if !_silent
+                && !err
+                    .downcast_ref::<::windows::core::Error>()
+                    .is_some_and(|err| {
+                        err.code() == ::windows::Win32::Foundation::ERROR_CANCELLED.to_hresult()
+                    })
+            {
+                crate::platform::windows::message_box(&format!("Installation failed:\n{err:#}!"));
+            }
+        }
+        std::process::exit(0);
+    });
+}
+
+""", r"""/// ZyDesk: tell the setup window how the installation went: "zy_install_stopped"
+/// (the permission prompt was declined, or it failed) or "zy_install_done".
 #[cfg(all(windows, feature = "flutter"))]
-fn zy_notify_setup_stopped() -> bool {
+fn zy_notify_setup(name: &str) -> bool {
     let mut m = std::collections::HashMap::new();
-    m.insert("name", "zy_install_stopped");
+    m.insert("name", name);
     match serde_json::to_string(&m) {
         Ok(data) => {
             crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, data) == Some(true)
@@ -1706,13 +2129,28 @@ fn zy_notify_setup_stopped() -> bool {
 
 #[inline]
 pub fn install_me(_options: String, _path: String, _silent: bool, _debug: bool) {
-""")
-
-patch(RS_UI, "安装：失败提示用中文，并留在安装界面", r"""                crate::platform::windows::message_box(&format!("Installation failed:\n{err:#}!"));
-            }
+    #[cfg(windows)]
+    std::thread::spawn(move || {
+        // ZyDesk: the "Launch now" button on the last page of the setup window.
+        if _options == "zy:launch" {
+            // Returns once the program's window is there (or after a few seconds).
+            crate::platform::windows::zy_launch_installed();
+            std::process::exit(0);
         }
-        std::process::exit(0);
-""", r"""                crate::platform::windows::message_box(&format!(
+        // ZyDesk: with "zyfinish" in the options, the setup window stays open after
+        // the installation and shows its last page ("done"). The installed program
+        // is opened from there, not automatically.
+        let zy_finish_page = !_silent && _options.contains("zyfinish");
+        if let Err(err) = crate::platform::windows::install_me(&_options, _path, _silent, _debug) {
+            log::error!("Installation failed: {err:#}");
+            if !_silent
+                && !err
+                    .downcast_ref::<::windows::core::Error>()
+                    .is_some_and(|err| {
+                        err.code() == ::windows::Win32::Foundation::ERROR_CANCELLED.to_hresult()
+                    })
+            {
+                crate::platform::windows::message_box(&format!(
                     "{}\n\n{err:#}!",
                     crate::lang::translate("Installation failed, please try again.".to_owned())
                 ));
@@ -1721,12 +2159,89 @@ patch(RS_UI, "安装：失败提示用中文，并留在安装界面", r"""     
             // stay on the setup window so the user can simply try again.
             #[cfg(feature = "flutter")]
             {
-                if !_silent && zy_notify_setup_stopped() {
+                if !_silent && zy_notify_setup("zy_install_stopped") {
                     return;
                 }
             }
+        } else if zy_finish_page {
+            #[cfg(feature = "flutter")]
+            {
+                if zy_notify_setup("zy_install_done") {
+                    return;
+                }
+            }
+            // The window could not be told: open the installed program right away.
+            crate::platform::windows::zy_launch_installed();
         }
         std::process::exit(0);
+    });
+}
+
+""")
+
+patch(RS_WIN, "安装：留在“安装完成”那一页时，不自动打开主界面", r"""    run_after_run_cmds(silent);
+    Ok(())
+}
+""", r"""    // ZyDesk: with "zyfinish" the setup window shows its "done" page and opens the
+    // program from there; only the tray icon is started here.
+    run_after_run_cmds(silent || options.contains("zyfinish"));
+    Ok(())
+}
+""")
+
+patch(RS_WIN, "安装：“立即体验”打开已安装的软件", r"""fn run_after_run_cmds(silent: bool) {
+    let (_, _, _, exe) = get_install_info();
+""", r"""/// ZyDesk: open the main window of the installed program, and come back once that
+/// window is there. Used by the "Launch now" button on the last page of the setup
+/// window, which closes right afterwards.
+pub fn zy_launch_installed() {
+    let (_, _, _, exe) = get_install_info();
+    let mut cmd = std::process::Command::new(&exe);
+    // The setup window runs out of the single-file exe's unpack folder and carries
+    // that exe's name in this variable; the installed program must not inherit it.
+    cmd.env_remove(PORTABLE_APPNAME_RUNTIME_ENV_KEY);
+    // Ask the new window to come to the front (the window code looks for this).
+    cmd.env(SET_FOREGROUND_WINDOW, "1");
+    match cmd.spawn() {
+        Ok(child) => {
+            unsafe { winapi::um::winuser::AllowSetForegroundWindow(child.id() as u32) };
+            // Wait until the new window exists (6 seconds at most): it takes the front
+            // while the setup window is still the one in front, so there is no moment
+            // with nothing on screen and the new window does not end up behind others.
+            let class_name_utf16 = wide_string(FLUTTER_RUNNER_WIN32_WINDOW_CLASS);
+            let window_name_utf16 = wide_string(&crate::get_app_name());
+            for _ in 0..60 {
+                let window =
+                    unsafe { FindWindowW(class_name_utf16.as_ptr(), window_name_utf16.as_ptr()) };
+                if !window.is_null() {
+                    // Created; give it a moment to draw before the setup window goes.
+                    std::thread::sleep(Duration::from_millis(500));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        Err(err) => {
+            log::error!("Failed to open the installed program {}: {}", exe, err);
+        }
+    }
+}
+
+fn run_after_run_cmds(silent: bool) {
+    let (_, _, _, exe) = get_install_info();
+""")
+
+patch(RS_FFI, "“关于”页的“检查更新”按钮", r"""pub fn main_set_common(_key: String, _value: String) {
+    #[cfg(target_os = "windows")]
+    if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
+""", r"""pub fn main_set_common(_key: String, _value: String) {
+    // ZyDesk: "Check for updates" on the About page.
+    if _key == "zy-check-update" {
+        crate::common::zy_check_update_manual();
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
 """)
 
 patch(RS_WIN, "系统提示框的标题用软件自己的名字", r"""    let caption = "RustDesk Output"
@@ -2420,7 +2935,7 @@ patch(CMPAGE, "被控端小窗：顶部换成自己的颜色", r"""            C
             Color(0xFF087A72),
 """)
 
-# --- 安装界面（版本 5：整个换成常见的安装界面样式）
+# --- 安装界面（版本 5：换成常见的安装界面样式；版本 6：分成三步）
 patch(MAIN, "安装界面：窗口小一些", r"""      getHiddenTitleBarWindowOptions(size: Size(800, 600), center: true);
 """, r"""      getHiddenTitleBarWindowOptions(size: Size(640, 560), center: true);
 """)
@@ -2433,22 +2948,35 @@ patch(INSTALL, "安装界面：新增状态变量", r"""  final RxBool cancelEna
 """, r"""  final RxBool cancelEnabled = true.obs;
   // ZyDesk: the setup window's own state.
   static const _zyStoppedEvent = 'zy_install_stopped';
+  static const _zyDoneEvent = 'zy_install_done';
   final RxBool zyAgreed = true.obs;
-  final RxBool zyCustom = false.obs;
-  final RxBool zyInstalling = false.obs;
+  // Which step is on screen: 0 choose, 1 installing, 2 done.
+  final RxInt zyStage = 0.obs;
+  // Read once when the window opens: installing changes both answers.
+  bool zyWasInstalled = false;
+  bool zyWasLower = false;
 """)
 
-patch(INSTALL, "安装界面：安装没成功时回到这个界面", r"""    windowManager.addListener(this);
+patch(INSTALL, "安装界面：安装结束后换到对应的那一步", r"""    windowManager.addListener(this);
     super.initState();
 """, r"""    windowManager.addListener(this);
     super.initState();
+    zyWasInstalled = bind.mainIsInstalled();
+    zyWasLower = zyWasInstalled && bind.mainIsInstalledLowerVersion();
     // ZyDesk: when the Windows permission prompt is declined, or the installation
-    // fails, come back to this page instead of staying on "installing".
+    // fails, come back to the first step instead of staying on "installing".
     platformFFI.registerEventHandler(_zyStoppedEvent, _zyStoppedEvent,
         (Map<String, dynamic> evt) async {
-      zyInstalling.value = false;
+      zyStage.value = 0;
       showProgress.value = false;
       cancelEnabled.value = true;
+      btnEnabled.value = true;
+    }, replace: true);
+    // ZyDesk: installed. Show the last step; the program is opened from there.
+    platformFFI.registerEventHandler(_zyDoneEvent, _zyDoneEvent,
+        (Map<String, dynamic> evt) async {
+      zyStage.value = 2;
+      showProgress.value = false;
       btnEnabled.value = true;
     }, replace: true);
 """)
@@ -2456,11 +2984,12 @@ patch(INSTALL, "安装界面：安装没成功时回到这个界面", r"""    wi
 patch(INSTALL, "安装界面：关闭时不再接收通知", r"""    windowManager.removeListener(this);
     super.dispose();
 """, r"""    platformFFI.unregisterEventHandler(_zyStoppedEvent, _zyStoppedEvent);
+    platformFFI.unregisterEventHandler(_zyDoneEvent, _zyDoneEvent);
     windowManager.removeListener(this);
     super.dispose();
 """)
 
-patch(INSTALL, "安装界面：新的布局", r"""  @override
+patch(INSTALL, "安装界面：新的布局（三步）", r"""  @override
   Widget build(BuildContext context) {
     final double em = 13;
     final isDarkTheme = MyTheme.currentThemeMode() == ThemeMode.dark;
@@ -2606,24 +3135,8 @@ patch(INSTALL, "安装界面：新的布局", r"""  @override
 
 """, r"""  @override
   Widget build(BuildContext context) {
-    // ZyDesk: a setup window in the usual style: the logo, one main button, and
-    // the options folded away under "Custom installation".
-    final bool zyInstalled = bind.mainIsInstalled();
-    final bool zyLower = zyInstalled && bind.mainIsInstalledLowerVersion();
-    final String zyAction =
-        zyInstalled ? (zyLower ? 'Update now' : 'Reinstall') : 'Install now';
-    final String zyHint = zyInstalled
-        ? (zyLower
-            ? 'An earlier version is installed on this device and will be updated.'
-            : 'This version is already installed on this device.')
-        : 'Secure and smooth remote control';
-    final String zyBusy =
-        zyLower ? 'Updating, please wait...' : 'Installing, please wait...';
-    final Color? zyText = Theme.of(context).textTheme.titleLarge?.color;
-    final Color zyAccent = MyTheme.zyAccent(context);
-    final TextStyle zySmall =
-        TextStyle(fontSize: 13, color: zyText?.withOpacity(0.6));
-    const String zyLicenseUrl = 'https://www.gnu.org/licenses/agpl-3.0.html';
+    // ZyDesk: a setup window in the usual three steps: choose where to install,
+    // wait while it installs, and a last page that says it is done.
     return Scaffold(
         backgroundColor: null,
         body: LayoutBuilder(
@@ -2632,161 +3145,19 @@ patch(INSTALL, "安装界面：新的布局", r"""  @override
               constraints: BoxConstraints(minHeight: constraints.maxHeight),
               child: Center(
                 child: Container(
-                  constraints: const BoxConstraints(maxWidth: 460),
+                  constraints: const BoxConstraints(maxWidth: 480),
                   padding:
                       const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      loadIcon(64),
-                      const SizedBox(height: 12),
-                      Text(appName,
-                          style: const TextStyle(
-                              fontSize: 26, fontWeight: FontWeight.w700)),
-                      const SizedBox(height: 2),
-                      Text('${translate('Version')} $kZyVersion',
-                          style: zySmall),
-                      const SizedBox(height: 8),
-                      Text(
-                        translate(zyHint),
-                        textAlign: TextAlign.center,
-                        style: zySmall,
-                      ),
-                      const SizedBox(height: 20),
-                      // The main button; while installing, a progress bar in its place.
-                      Obx(() => zyInstalling.value
-                          ? SizedBox(
-                              width: 280,
-                              height: 46,
-                              child: Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  const LinearProgressIndicator(),
-                                  const SizedBox(height: 10),
-                                  Text(translate(zyBusy), style: zySmall),
-                                ],
-                              ),
-                            )
-                          : SizedBox(
-                              width: 280,
-                              height: 46,
-                              child: ElevatedButton(
-                                onPressed: (btnEnabled.value && zyAgreed.value)
-                                    ? install
-                                    : null,
-                                child: Text(
-                                  translate(zyAction),
-                                  style: const TextStyle(fontSize: 16),
-                                ),
-                              ),
-                            )),
-                      const SizedBox(height: 10),
-                      Wrap(
-                        alignment: WrapAlignment.center,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Obx(() => Checkbox(
-                                visualDensity: const VisualDensity(
-                                    horizontal: -4, vertical: -4),
-                                value: zyAgreed.value,
-                                onChanged: (v) => btnEnabled.value
-                                    ? zyAgreed.value = !zyAgreed.value
-                                    : null,
-                              )),
-                          const SizedBox(width: 6),
-                          Text(translate('I have read and agree to the'),
-                              style: zySmall),
-                          InkWell(
-                            hoverColor: Colors.transparent,
-                            onTap: () => launchUrlString(zyLicenseUrl),
-                            child: Tooltip(
-                              message: zyLicenseUrl,
-                              child: Text(
-                                translate('Software License Agreement'),
-                                style:
-                                    TextStyle(fontSize: 13, color: zyAccent),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          Obx(() => TextButton.icon(
-                                onPressed: btnEnabled.value
-                                    ? () => zyCustom.value = !zyCustom.value
-                                    : null,
-                                icon: Icon(
-                                    zyCustom.value
-                                        ? Icons.expand_less
-                                        : Icons.expand_more,
-                                    size: 18),
-                                label: Text(translate('Custom installation')),
-                              )),
-                          const Spacer(),
-                          Offstage(
-                            offstage: bind.installShowRunWithoutInstall(),
-                            child: Obx(() => TextButton(
-                                  onPressed: btnEnabled.value
-                                      ? () => bind.installRunWithoutInstall()
-                                      : null,
-                                  child:
-                                      Text(translate('Run without install')),
-                                )),
-                          ),
-                        ],
-                      ),
-                      // Folded away by default: where to install, and the shortcuts.
-                      Obx(() => zyCustom.value
-                          ? Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                const SizedBox(height: 6),
-                                Text(translate('Installation Path'),
-                                    style: zySmall),
-                                const SizedBox(height: 6),
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: TextField(
-                                        controller: controller,
-                                        readOnly: true,
-                                        decoration: const InputDecoration(
-                                          contentPadding: EdgeInsets.all(10),
-                                        ),
-                                      ).workaroundFreezeLinuxMint(),
-                                    ),
-                                    const SizedBox(width: 10),
-                                    OutlinedButton(
-                                      onPressed: btnEnabled.value
-                                          ? selectInstallPath
-                                          : null,
-                                      child: Text(translate('Change Path')),
-                                    ),
-                                  ],
-                                ),
-                                ValueListenableBuilder<TextEditingValue>(
-                                  valueListenable: controller,
-                                  builder: (context, value, child) =>
-                                      InstallDirectoryWarning(
-                                          directoryPath: value.text),
-                                ),
-                                const SizedBox(height: 8),
-                                Option(startmenu,
-                                    label: 'Create start menu shortcuts'),
-                                const SizedBox(height: 6),
-                                Option(desktopicon,
-                                    label: 'Create desktop icon'),
-                                const SizedBox(height: 6),
-                                Option(printer,
-                                    label: 'Install {$appName} Printer'),
-                              ],
-                            )
-                          : const SizedBox.shrink()),
-                    ],
-                  ),
+                  child: Obx(() {
+                    final int zyNow = zyStage.value;
+                    if (zyNow == 1) {
+                      return _zyInstallingPage(context);
+                    }
+                    if (zyNow == 2) {
+                      return _zyDonePage(context);
+                    }
+                    return _zyChoosePage(context);
+                  }),
                 ),
               ),
             ),
@@ -2794,13 +3165,256 @@ patch(INSTALL, "安装界面：新的布局", r"""  @override
         ));
   }
 
+  TextStyle _zySmallStyle(BuildContext context) {
+    return TextStyle(
+        fontSize: 13,
+        color: Theme.of(context).textTheme.titleLarge?.color?.withOpacity(0.6));
+  }
+
+  /// The top of the first two steps: logo, name, version and one line of text.
+  List<Widget> _zyHeader(BuildContext context, String hint) {
+    final TextStyle zySmall = _zySmallStyle(context);
+    return [
+      loadIcon(64),
+      const SizedBox(height: 12),
+      Text(appName,
+          style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w700)),
+      const SizedBox(height: 2),
+      Text('${translate('Version')} $kZyVersion', style: zySmall),
+      const SizedBox(height: 8),
+      Text(hint, textAlign: TextAlign.center, style: zySmall),
+    ];
+  }
+
+  /// Step 1: where to install, the shortcuts, and the main button.
+  Widget _zyChoosePage(BuildContext context) {
+    final String zyAction = zyWasInstalled
+        ? (zyWasLower ? 'Update now' : 'Reinstall')
+        : 'Install now';
+    final String zyHint = zyWasInstalled
+        ? (zyWasLower
+            ? 'An earlier version is installed on this device and will be updated.'
+            : 'This version is already installed on this device.')
+        : 'Secure and smooth remote control';
+    final TextStyle zySmall = _zySmallStyle(context);
+    final Color zyAccent = MyTheme.zyAccent(context);
+    const String zyLicenseUrl = 'https://www.gnu.org/licenses/agpl-3.0.html';
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        ..._zyHeader(context, translate(zyHint)),
+        const SizedBox(height: 18),
+        // Where the program goes: always in view, with a button to change it.
+        Align(
+          alignment: Alignment.centerLeft,
+          child: Text(translate('Installation Path'), style: zySmall),
+        ),
+        const SizedBox(height: 6),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                controller: controller,
+                readOnly: true,
+                decoration: const InputDecoration(
+                  contentPadding: EdgeInsets.all(10),
+                ),
+              ).workaroundFreezeLinuxMint(),
+            ),
+            const SizedBox(width: 10),
+            Obx(() => OutlinedButton(
+                  onPressed: btnEnabled.value ? selectInstallPath : null,
+                  child: Text(translate('Change Path')),
+                )),
+          ],
+        ),
+        ValueListenableBuilder<TextEditingValue>(
+          valueListenable: controller,
+          builder: (context, value, child) =>
+              InstallDirectoryWarning(directoryPath: value.text),
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(child: Option(desktopicon, label: 'Create desktop icon')),
+            const SizedBox(width: 8),
+            Expanded(
+                child:
+                    Option(startmenu, label: 'Create start menu shortcuts')),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Option(printer, label: 'Install {$appName} Printer'),
+        const SizedBox(height: 18),
+        Obx(() => SizedBox(
+              width: 280,
+              height: 46,
+              child: ElevatedButton(
+                onPressed:
+                    (btnEnabled.value && zyAgreed.value) ? install : null,
+                child: Text(
+                  translate(zyAction),
+                  style: const TextStyle(fontSize: 16),
+                ),
+              ),
+            )),
+        const SizedBox(height: 10),
+        Wrap(
+          alignment: WrapAlignment.center,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Obx(() => Checkbox(
+                  visualDensity:
+                      const VisualDensity(horizontal: -4, vertical: -4),
+                  value: zyAgreed.value,
+                  onChanged: (v) => btnEnabled.value
+                      ? zyAgreed.value = !zyAgreed.value
+                      : null,
+                )),
+            const SizedBox(width: 6),
+            Text(translate('I have read and agree to the'), style: zySmall),
+            InkWell(
+              hoverColor: Colors.transparent,
+              onTap: () => launchUrlString(zyLicenseUrl),
+              child: Tooltip(
+                message: zyLicenseUrl,
+                child: Text(
+                  translate('Software License Agreement'),
+                  style: TextStyle(fontSize: 13, color: zyAccent),
+                ),
+              ),
+            ),
+          ],
+        ),
+        Offstage(
+          offstage: bind.installShowRunWithoutInstall(),
+          child: Obx(() => TextButton(
+                onPressed: btnEnabled.value
+                    ? () => bind.installRunWithoutInstall()
+                    : null,
+                child: Text(translate('Run without install')),
+              )),
+        ),
+      ],
+    );
+  }
+
+  /// Step 2: installing. Nothing to click; Windows asks for permission first.
+  Widget _zyInstallingPage(BuildContext context) {
+    final TextStyle zySmall = _zySmallStyle(context);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        ..._zyHeader(
+            context,
+            translate(zyWasLower
+                ? 'Updating, please wait...'
+                : 'Installing, please wait...')),
+        const SizedBox(height: 28),
+        const SizedBox(
+          width: 320,
+          child: LinearProgressIndicator(),
+        ),
+        const SizedBox(height: 16),
+        Text(
+          translate('If Windows asks for permission, choose Yes.'),
+          textAlign: TextAlign.center,
+          style: zySmall,
+        ),
+        const SizedBox(height: 6),
+        SelectionArea(
+          child: Text(
+            '${translate('Installation Path')}: ${controller.text}',
+            textAlign: TextAlign.center,
+            style: zySmall,
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Step 3: done. Shows where the program is, and opens it.
+  Widget _zyDonePage(BuildContext context) {
+    final TextStyle zySmall = _zySmallStyle(context);
+    final Color zyAccent = MyTheme.zyAccent(context);
+    final String zyPath = controller.text;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        Icon(Icons.check_circle, size: 64, color: zyAccent),
+        const SizedBox(height: 14),
+        Text(
+            translate(
+                zyWasLower ? 'Update complete' : 'Installation complete'),
+            style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w700)),
+        const SizedBox(height: 8),
+        Text(
+          '$appName $kZyVersion ${translate('is now installed on this device.')}',
+          textAlign: TextAlign.center,
+          style: zySmall,
+        ),
+        const SizedBox(height: 22),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: Text(translate('Installation Path'), style: zySmall),
+        ),
+        const SizedBox(height: 6),
+        Row(
+          children: [
+            Expanded(
+              child: SelectionArea(
+                child: Text(zyPath),
+              ),
+            ),
+            const SizedBox(width: 10),
+            OutlinedButton(
+              onPressed: () => launchUrlString(Uri.file(zyPath).toString()),
+              child: Text(translate('Open install location')),
+            ),
+          ],
+        ),
+        const SizedBox(height: 26),
+        Obx(() => SizedBox(
+              width: 280,
+              height: 46,
+              child: ElevatedButton(
+                onPressed: btnEnabled.value
+                    ? () {
+                        btnEnabled.value = false;
+                        // Opens the installed program and closes this window.
+                        bind.installInstallMe(options: 'zy:launch', path: '');
+                      }
+                    : null,
+                child: Text(
+                  translate('Launch now'),
+                  style: const TextStyle(fontSize: 16),
+                ),
+              ),
+            )),
+      ],
+    );
+  }
+
 """)
 
-patch(INSTALL, "安装界面：开始安装时显示进度", r"""      showProgress.value = true;
+patch(INSTALL, "安装界面：开始安装时换到第二步，装完留在界面上", r"""      showProgress.value = true;
       String args = '';
+      if (startmenu.value) args += ' startmenu';
+      if (desktopicon.value) args += ' desktopicon';
+      if (printer.value) args += ' printer';
+      bind.installInstallMe(options: args, path: installPath);
 """, r"""      showProgress.value = true;
-      zyInstalling.value = true;
+      zyStage.value = 1;
       String args = '';
+      if (startmenu.value) args += ' startmenu';
+      if (desktopicon.value) args += ' desktopicon';
+      if (printer.value) args += ' printer';
+      // ZyDesk: stay open afterwards and show the "done" step.
+      args += ' zyfinish';
+      bind.installInstallMe(options: args, path: installPath);
 """)
 
 # 任务栏和 Alt+Tab 里显示的窗口名字。官方是“软件名 - Install”，改成“软件名 安装程序”。
@@ -2846,12 +3460,20 @@ CN_NEW = [
     ("Allow others to control this computer", "允许远程本设备"),
     ("Control another computer", "远程控制设备"),
     ("Control desktop", "远程控制"),
-    ("Open-source licenses", "开源许可"),
+    ("Open-source notices", "开源软件声明"),
+    ("Modified version, built on", "修改版本构建于"),
     ("is based on the open-source software", "基于开源软件"),
     ("with modifications.", "修改而成。"),
     ("This software is released under the GNU AGPL-3.0 license, with no warranty. You may redistribute it under the terms of that license.", "本软件按 GNU AGPL-3.0 许可证发布，不提供任何担保。您可以按该许可证的条款再分发本软件。"),
     ("Source code", "源代码"),
     ("License text", "许可证全文"),
+    ("Technical information", "技术信息"),
+    ("Check for updates", "检查更新"),
+    ("Checking for updates...", "正在检查更新..."),
+    ("You are using the latest version.", "当前已是最新版本"),
+    ("Could not check for updates. Please check your network and try again.", "检查更新失败，请检查网络后重试"),
+    ("Online update is available in the installed version only.", "免安装运行的版本不支持在线更新，请安装后使用"),
+    ("Online update is not enabled in this build.", "此版本未开启在线更新"),
     ("Membership and the high-speed channel are under development.", "会员服务即将上线，敬请期待。"),
     ("New version available", "发现新版本"),
     ("Repair installation", "修复安装"),
@@ -2872,7 +3494,12 @@ CN_NEW = [
     ("Updating, please wait...", "正在更新，请稍候..."),
     ("I have read and agree to the", "我已阅读并同意"),
     ("Software License Agreement", "《软件许可协议》"),
-    ("Custom installation", "自定义安装"),
+    ("If Windows asks for permission, choose Yes.", "如果系统弹出权限确认，请选择“是”"),
+    ("Installation complete", "安装完成"),
+    ("Update complete", "更新完成"),
+    ("is now installed on this device.", "已安装到本设备"),
+    ("Open install location", "打开安装位置"),
+    ("Launch now", "立即体验"),
     ("Installation failed, please try again.", "安装未能完成，请重试。"),
 ]
 
@@ -3094,9 +3721,15 @@ def main():
         fail("升级签名钥匙的公开部分格式不对（应当是 64 位十六进制）")
     update_enabled = bool(pubkey)
     key_bytes = bytes.fromhex(pubkey) if pubkey else bytes(32)
+
+    # “关于”页显不显示“开源软件声明”这个入口。不填就是显示
+    about_oss = (os.environ.get("ZY_ABOUT_OSS") or "1").strip()
+    if about_oss not in ("0", "1"):
+        fail(f"ZY_ABOUT_OSS 只能是 1（显示）或 0（不显示），现在是：{about_oss}")
     values = {
         "__ZY_SOURCE_URL__": source_url,
         "__ZY_VERSION__": version,
+        "__ZY_ABOUT_OSS__": "true" if about_oss == "1" else "false",
         "__ZY_UPDATE_ENABLED__": "true" if update_enabled else "false",
         "__ZY_PUBKEY_BYTES__": ", ".join(str(b) for b in key_bytes),
     }
@@ -3159,6 +3792,7 @@ def main():
             f.write(f"- 改动脚本版本：{UI_VERSION}（改了 {len(PATCHES)} 处代码、{len(CN_CHANGE) + len(CN_RAW) + len(CN_NEW)} 条中文文字）\n")
             f.write(f"- 软件版本号：`{version}`\n")
             f.write("- 自动升级：" + ("已启用（只认你的签名钥匙）\n" if update_enabled else "未启用（仓库里还没有配置签名钥匙 ZYDESK_UPDATE_KEY）\n"))
+            f.write("- “关于”页的“开源软件声明”入口：" + ("显示\n" if about_oss == "1" else "不显示（声明只随安装目录里的文件和安装界面的协议链接提供）\n"))
 
 
 if __name__ == "__main__":
