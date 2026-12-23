@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 改动脚本（版本 2）。
+"""ZyDesk 改动脚本（版本 4）。
 
 编译时由 my-windows-build.yml 调用，直接修改官方源码：
   1. 主色从蓝色改成青绿色
@@ -13,6 +13,21 @@
      不再卸掉服务，所以窗口不会关掉重开；右下角菜单里不再有“停止服务”
   8. （版本 2）自动升级：去自己的服务器检查新版本、只认自己的签名钥匙、
      有新版本时弹窗提示，点“立即升级”就自动下载安装
+  9. （版本 3）修正“升级后还提示同一个版本”：
+     - 只有已安装的那一份才检查升级。双击下载的 exe 打开的那一份运行在临时解压
+       文件夹里，从它发起升级会和升级程序抢同一个文件夹，装出半新半旧的程序
+     - 电脑上已经装了同一版或更新的版本时，双击下载的 exe 直接打开已安装的那一份
+     - 升级时只要有一个文件没写进去，就停下来报错，不再拿不完整的文件去安装
+ 10. （版本 4）右下角图标常驻，关窗口不等于退出：
+     - 后台服务和右下角图标不再因为“已暂停”而在安装/升级时被去掉；
+       已安装的那一份每次打开主界面都会把图标带起来
+     - 右下角菜单：打开主界面 / 退出。退出 = 暂停被远程 + 关掉窗口 + 图标消失，
+       不卸载后台服务，所以不需要管理员确认；下次打开软件（或开机登录）自动恢复。
+       自己用主界面上的开关关掉的，不会被自动打开
+     - 没安装（或装的是旧版）时，打开后提示安装/升级
+     - 升级提示里“当前版本”和“新版本”相同时，改成说明“上次升级没换完整，再升级一次”
+ 11. （版本 4）整体换成自己的外观：标题栏、按钮、输入框、弹窗、提示、菜单、滚动条、
+     设置页、设备卡片、远程工具栏、被控端小窗、安装页、升级进度条
 
 每一处都是“找到原文 -> 换成新文”。原文找不到、或者次数不对时，脚本会报错停下，
 不会编出改了一半的东西。它只改这次编译用的临时副本，不改仓库里的源码。
@@ -28,7 +43,7 @@ import os
 import re
 import sys
 
-UI_VERSION = "2"
+UI_VERSION = "4"
 
 ROOT = os.environ.get("ZY_ROOT", ".")
 
@@ -45,6 +60,16 @@ RS_HTTP = "src/hbbs_http/http_client.rs"
 RS_META = "src/update_metadata.rs"
 RS_UI = "src/ui_interface.rs"
 RS_TRAY = "src/tray.rs"
+RS_MAIN = "src/core_main.rs"
+PK_MAIN = "libs/portable/src/main.rs"
+PK_READER = "libs/portable/src/bin_reader.rs"
+RS_WIN = "src/platform/windows.rs"
+TABBAR = "flutter/lib/desktop/widgets/tabbar_widget.dart"
+PEERTAB = "flutter/lib/common/widgets/peer_tab_page.dart"
+TOOLBAR = "flutter/lib/desktop/widgets/remote_toolbar.dart"
+CMPAGE = "flutter/lib/desktop/pages/server_page.dart"
+INSTALL = "flutter/lib/desktop/pages/install_page.dart"
+UPDPROG = "flutter/lib/desktop/widgets/update_progress.dart"
 
 PATCHES = []
 
@@ -129,6 +154,7 @@ patch(HOME, "主界面：启动时留意有没有新版本", r"""    super.initS
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _zyPromptUpdate(stateGlobal.updateUrl.value);
+      _zyPromptInstall();
     });
     _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
 """)
@@ -232,8 +258,40 @@ patch(HOME, "主界面：新布局的代码", r"""  buildRightPane(BuildContext 
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 12, 4),
+            child: Row(
+              children: [
+                loadIcon(28),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        bind.mainGetAppNameSync(),
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.w700),
+                      ),
+                      Text(
+                        'v$kZyVersion',
+                        style: TextStyle(
+                            fontSize: 11,
+                            color: Theme.of(context)
+                                .textTheme
+                                .titleLarge
+                                ?.color
+                                ?.withOpacity(0.5)),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
           Center(child: buildPresetPasswordWarning()),
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
           _buildZyNavItem(
               context, 0, Icons.desktop_windows, translate('Remote Control')),
           _buildZyNavItem(context, 1, Icons.grid_view_rounded, translate('Device List')),
@@ -524,6 +582,40 @@ patch(HOME, "主界面：新布局的代码", r"""  buildRightPane(BuildContext 
     );
   }
 
+  /// ZyDesk: a copy that is not installed has no tray icon, stops when its window
+  /// is closed and cannot update itself. Say so once per start and offer to install.
+  void _zyPromptInstall() {
+    if (!mounted || !isWindows || bind.isDisableInstallation()) {
+      return;
+    }
+    final bool installed = bind.mainIsInstalled();
+    final bool lower = installed && bind.mainIsInstalledLowerVersion();
+    if (installed && !lower) {
+      return;
+    }
+    msgBoxCommon(
+        gFFI.dialogManager,
+        lower ? 'Upgrade the installed version' : 'Install on this computer',
+        Text(translate(lower
+            ? 'An older version is installed on this computer. Upgrade it to use this version from now on.'
+            : 'Install it to keep it running in the background with an icon next to the clock, to start with Windows and to update itself. Opened like this, it stops completely when the window is closed.')),
+        [
+          dialogButton('Later', isOutline: true, onPressed: () {
+            gFFI.dialogManager.dismissAll();
+          }),
+          dialogButton(lower ? 'Upgrade now' : 'Install now',
+              onPressed: () async {
+            gFFI.dialogManager.dismissAll();
+            await rustDeskWinManager.closeAllSubWindows();
+            if (lower) {
+              bind.mainUpdateMe();
+            } else {
+              bind.mainGotoInstall();
+            }
+          }),
+        ]);
+  }
+
   /// ZyDesk: tell the user once per start that a newer version is published.
   void _zyPromptUpdate(String url) {
     if (!mounted || _zyUpdatePrompted || url.isEmpty) {
@@ -534,11 +626,18 @@ patch(HOME, "主界面：新布局的代码", r"""  buildRightPane(BuildContext 
     }
     _zyUpdatePrompted = true;
     final String newVersion = bind.mainGetNewVersion();
+    // The offered version is the version of this window's own code: then the
+    // other half of the program is older, because an earlier update could not
+    // replace every file. Say that instead of "1.0.6 -> 1.0.6"; updating again
+    // completes it.
+    final bool repair = newVersion == kZyVersion;
     msgBoxCommon(
         gFFI.dialogManager,
-        'New version available',
-        Text(
-            '${translate('Current version')}: $kZyVersion\n${translate('New version')}: $newVersion'),
+        repair ? 'Finish the update' : 'New version available',
+        Text(repair
+            ? translate(
+                'Some program files were not replaced by the last update. Update again to finish it.')
+            : '${translate('Current version')}: $kZyVersion\n${translate('New version')}: $newVersion'),
         [
           dialogButton('Later', isOutline: true, onPressed: () {
             gFFI.dialogManager.dismissAll();
@@ -1048,14 +1147,14 @@ patch(RS_UI, "开关：服务在运行时只暂停/恢复，不卸载服务", r"
         }
 """, r"""        #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
-            // ZyDesk: while the background service is running, pausing and resuming
-            // only flip the option below (no service removal, no UAC prompt, no
-            // window restart). The service is (re)installed only when it is missing.
+            // ZyDesk: pausing and resuming only flip the option below (no service
+            // removal, no UAC prompt, no window restart). The background service is
+            // (re)installed only when it is missing and remote control is switched on.
             #[cfg(target_os = "windows")]
-            let zy_service_running = crate::platform::is_self_service_running();
+            let zy_soft = value == "Y" || crate::platform::is_self_service_running();
             #[cfg(not(target_os = "windows"))]
-            let zy_service_running = false;
-            if crate::platform::is_installed() && !zy_service_running {
+            let zy_soft = false;
+            if crate::platform::is_installed() && !zy_soft {
                 if value == "Y" {
                     if crate::platform::uninstall_service(true, false) {
                         return;
@@ -1070,12 +1169,278 @@ patch(RS_UI, "开关：服务在运行时只暂停/恢复，不卸载服务", r"
         }
 """)
 
-patch(RS_TRAY, "右下角菜单不再有“停止服务”", r"""    let hide_stop_service = crate::ui_interface::get_builtin_option(
+patch(RS_UI, "开关：自己动过开关，就不再按“退出前的状态”自动恢复", r"""        let mut options = OPTIONS.lock().unwrap();
+        if value.is_empty() {
+            options.remove(&key);
+        } else {
+            options.insert(key.clone(), value.clone());
+        }
+        ipc::set_options(options.clone()).ok();
+""", r"""        let mut options = OPTIONS.lock().unwrap();
+        if value.is_empty() {
+            options.remove(&key);
+        } else {
+            options.insert(key.clone(), value.clone());
+        }
+        // ZyDesk: the switch is the user's own choice. It replaces the note that
+        // "Quit" in the tray menu leaves for the next start.
+        if key == "stop-service" {
+            options.remove("zy-resume-on-start");
+        }
+        ipc::set_options(options.clone()).ok();
+""")
+
+# ---------------------------------------------------------------- 8b. 右下角图标常驻、“退出”才真正退出（版本 4）
+#
+# 官方的设计：右下角图标只在“后台服务装着”的时候才有；菜单里的“停止服务”会把服务整个卸掉。
+# 官方的安装/升级代码还把“已暂停”当成“不要后台服务”：这时安装或升级，会把服务和图标都去掉，
+# 结果就是右下角没有图标、关掉窗口等于全部退出。
+# 这里改成：服务和图标总是在；暂停只是暂停；菜单里的“退出”不卸载任何东西。
+
+patch(RS_TRAY, "右下角菜单：打开主界面 / 退出", r"""    let hide_stop_service = crate::ui_interface::get_builtin_option(
         keys::OPTION_HIDE_STOP_SERVICE,
     ) == "Y";
-""", r"""    // ZyDesk: pausing is done with the switch in the main window; this menu entry
-    // would remove the background service altogether.
-    let hide_stop_service = true;
+    // The tray icon is only shown when the service is running, so we don't need to check
+    // the `stop-service` option here.
+    let quit_i = if !hide_stop_service {
+        Some(MenuItem::new(translate("Stop service".to_owned()), true, None))
+    } else {
+        None
+    };
+    let open_i = MenuItem::new(translate("Open".to_owned()), true, None);
+""", r"""    // ZyDesk: the menu is "Open main window" and "Quit". Quit does not remove the
+    // background service (that needs administrator rights and restarts everything):
+    // it pauses being controlled, closes the windows and takes this icon away until
+    // the program is started again.
+    let hide_stop_service = false;
+    let quit_i = if !hide_stop_service {
+        Some(MenuItem::new(translate("Quit".to_owned()), true, None))
+    } else {
+        None
+    };
+    let open_i = MenuItem::new(translate("Open main window".to_owned()), true, None);
+""")
+
+patch(RS_TRAY, "右下角图标：启动时把上次“退出”留下的暂停恢复过来", r"""    #[cfg(windows)]
+    if !crate::platform::windows::try_lock_tray_single_instance() {
+        log::info!("Another tray process is already running in this session, exit");
+        return Ok(());
+    }
+""", r"""    #[cfg(windows)]
+    if !crate::platform::windows::try_lock_tray_single_instance() {
+        log::info!("Another tray process is already running in this session, exit");
+        return Ok(());
+    }
+    // ZyDesk: starting the program again after "Quit" switches things back on.
+    #[cfg(windows)]
+    std::thread::spawn(zy_resume_after_quit);
+""")
+
+patch(RS_TRAY, "右下角菜单：“退出”不再卸载后台服务", r"""                    // Remove the icon first: on success `uninstall_service()` ends
+                    // this process with `std::process::exit`, which skips the
+                    // destructor that would remove it, leaving a ghost icon behind.
+                    #[cfg(windows)]
+                    let _ = _tray_icon
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .map(|t| t.set_visible(false));
+                    if !crate::platform::uninstall_service(false, false) {
+                        *control_flow = ControlFlow::Exit;
+                    }
+                    // Still alive, so stopping the service failed or was cancelled
+                    // in the UAC prompt. Show the icon again.
+                    #[cfg(windows)]
+                    let _ = _tray_icon
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .map(|t| t.set_visible(true));
+""", r"""                    // ZyDesk: "Quit". Take the icon away first, then pause being
+                    // controlled and close the windows. The background service stays
+                    // installed, so no administrator prompt is needed.
+                    #[cfg(windows)]
+                    {
+                        let _ = _tray_icon
+                            .lock()
+                            .unwrap()
+                            .as_mut()
+                            .map(|t| t.set_visible(false));
+                        zy_quit();
+                        *control_flow = ControlFlow::Exit;
+                    }
+                    #[cfg(not(windows))]
+                    if !crate::platform::uninstall_service(false, false) {
+                        *control_flow = ControlFlow::Exit;
+                    }
+""")
+
+patch(RS_TRAY, "右下角图标：退出/恢复用到的几个函数", r"""fn load_icon_from_asset() -> Option<image::DynamicImage> {
+""", r"""/// ZyDesk: "Quit" pauses being controlled through the background service and leaves
+/// a mark next to the pause; the next start of this program (by hand, or when
+/// logging in) takes the mark and that pause away again. A pause chosen with the
+/// switch in the main window carries no mark and is left alone.
+///
+/// The options are read from the service and written back on the same connection,
+/// so nothing else is changed, and nothing at all when the service cannot be reached.
+/// Returns `None` when it could not be done.
+#[cfg(windows)]
+#[tokio::main(flavor = "current_thread")]
+async fn zy_pause_or_resume(quit: bool) -> Option<()> {
+    const PAUSED: &str = "stop-service";
+    const MARK: &str = "zy-resume-on-start";
+    let mut c = crate::ipc::connect(1000, "").await.ok()?;
+    c.send(&Data::Options(None)).await.ok()?;
+    let mut options = match c.next_timeout(2000).await {
+        Ok(Some(Data::Options(Some(options)))) => options,
+        _ => return None,
+    };
+    let paused = options.get(PAUSED).map_or(false, |v| v == "Y");
+    let marked = options.get(MARK).map_or(false, |v| v == "Y");
+    let changed = if quit {
+        if paused {
+            // Already paused, by the switch or by an earlier "Quit": leave it as it is.
+            false
+        } else {
+            options.insert(PAUSED.to_owned(), "Y".to_owned());
+            options.insert(MARK.to_owned(), "Y".to_owned());
+            true
+        }
+    } else if marked {
+        options.remove(PAUSED);
+        options.remove(MARK);
+        true
+    } else {
+        false
+    };
+    if changed {
+        c.send(&Data::Options(Some(options))).await.ok()?;
+        // The service answers once the change is applied.
+        match c.next_timeout(3000).await {
+            Ok(Some(Data::Options(None))) => {}
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+/// ZyDesk: "Quit" in the tray menu.
+#[cfg(windows)]
+fn zy_quit() {
+    for _ in 0..3 {
+        if zy_pause_or_resume(true).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    crate::platform::zy_close_main_windows();
+}
+
+/// ZyDesk: undo the pause that "Quit" left behind. Called when the tray icon starts
+/// and when the main window of the installed program starts. The background service
+/// may still be starting right after logging in, so keep trying for a minute.
+#[cfg(windows)]
+pub(crate) fn zy_resume_after_quit() {
+    for _ in 0..30 {
+        if zy_pause_or_resume(false).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    // A window that was starting at the same moment can write back the options it
+    // had read before. Look once more when it has caught up.
+    std::thread::sleep(Duration::from_secs(5));
+    let _ = zy_pause_or_resume(false);
+}
+
+fn load_icon_from_asset() -> Option<image::DynamicImage> {
+""")
+
+patch(RS_MAIN, "打开主界面时总是把右下角图标带起来（已安装的那一份）", r"""        #[cfg(target_os = "windows")]
+        let should_check_start_tray = crate::platform::is_self_service_running()
+            && crate::platform::is_cur_exe_the_installed();
+""", r"""        // ZyDesk: the installed copy always has its icon next to the clock, also
+        // while the background service is not running.
+        #[cfg(target_os = "windows")]
+        let should_check_start_tray = crate::platform::is_cur_exe_the_installed();
+        // ZyDesk: opening the program again after "Quit" switches things back on,
+        // even if the tray icon cannot be started for some reason.
+        #[cfg(target_os = "windows")]
+        if should_check_start_tray {
+            std::thread::spawn(crate::tray::zy_resume_after_quit);
+        }
+""")
+
+patch(RS_WIN, "安装/升级时总是建好后台服务（“已暂停”不再等于“不要服务”）", r"""    let stop = Config::get_option("stop-service") == "Y";
+    if stop {
+        format!("
+if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del""", r"""    // ZyDesk: "paused" is only a switch now. The background service and the tray
+    // icon's start-up shortcut are always set up.
+    let stop = false;
+    if stop {
+        format!("
+if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del""")
+
+patch(RS_WIN, "暂停时安装，后台服务也按平常的方式建好", r"""    if legacy.is_empty() || (is_create && Config::get_option("stop-service") == "Y") {
+        return Ok(legacy);
+    }
+""", r"""    // ZyDesk: "paused" no longer means "no background service" (see
+    // `get_create_service`), so it does not pick a different way to create it.
+    if legacy.is_empty() {
+        return Ok(legacy);
+    }
+""")
+
+patch(RS_WIN, "安装后总是启动右下角图标", r"""    if Config::get_option("stop-service") != "Y" {
+        allow_err!(std::process::Command::new(&exe).arg("--tray").spawn());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+""", r"""    // ZyDesk: the tray icon is always there; "paused" no longer takes it away.
+    allow_err!(std::process::Command::new(&exe).arg("--tray").spawn());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+""")
+
+patch(RS_WIN, "升级后总是有后台服务", r"""    let restore_service_cmd = if is_service_running {
+        format!("sc start {}", &app_name)
+    } else {
+        "".to_owned()
+    };
+""", r"""    // ZyDesk: after an update the background service always exists and runs,
+    // whether or not it did before. `sc create` only reports an error when the
+    // service is already there; `sc start` then starts it.
+    let _ = is_service_running;
+    let restore_service_cmd = get_create_service(&exe);
+""")
+
+patch(RS_WIN, "升级后总是有右下角图标", r"""            if tray_sessions.is_empty() {
+                log::info!("No tray process found.");
+            } else {
+""", r"""            if tray_sessions.is_empty() {
+                log::info!("No tray process found.");
+                // ZyDesk: the tray icon is always there after an update, also when
+                // it was missing before.
+                if !is_root {
+                    allow_err!(run_exe_direct(&exe, vec!["--tray"], false));
+                }
+            } else {
+""")
+
+patch(RS_WIN, "关掉当前用户的主窗口（右下角“退出”用）", r"""pub fn handle_custom_client_staging_dir_before_update(
+""", r"""/// ZyDesk: close the main windows of the current user session ("Quit" in the tray
+/// menu). Other sessions and the background service are left alone.
+pub fn zy_close_main_windows() {
+    let app_exe_name = format!("{}.exe", crate::get_app_name());
+    let session = get_current_process_session_id();
+    let pids = crate::platform::get_pids_of_process_with_args::<_, &str>(&app_exe_name, &[])
+        .into_iter()
+        .filter(|pid| get_session_id_of_process(pid.as_u32()) == session)
+        .collect::<Vec<_>>();
+    if !pids.is_empty() {
+        allow_err!(kill_process_by_pids(&app_exe_name, pids));
+    }
+}
+
+pub fn handle_custom_client_staging_dir_before_update(
 """)
 
 # ---------------------------------------------------------------- 9. 自动升级（Rust）
@@ -1137,9 +1502,35 @@ pub(crate) fn zy_is_update_url(url: &str) -> bool {
     }
 }
 
+/// True when this process is the installed program, not a copy that the downloaded
+/// exe unpacked into its temporary folder.
+#[cfg(target_os = "windows")]
+pub(crate) fn zy_is_installed_copy() -> bool {
+    if crate::platform::is_cur_exe_the_installed() {
+        return true;
+    }
+    // The same file reached through another spelling of the path (short names, links).
+    let (_, _, _, installed_exe) = crate::platform::get_install_info();
+    match (
+        std::env::current_exe().and_then(std::fs::canonicalize),
+        std::fs::canonicalize(&installed_exe),
+    ) {
+        (Ok(current), Ok(installed)) => current == installed,
+        _ => false,
+    }
+}
+
 pub fn check_software_update() {
     // ZyDesk: renamed builds check too, against our own update server.
     if zy_update_base().is_none() {
+        return;
+    }
+    // ZyDesk: only the installed copy looks for updates. A copy started by
+    // double-clicking the downloaded exe runs out of the packer's unpack folder,
+    // which is the very folder a new version gets unpacked into: its files are in
+    // use, cannot be replaced, and the update would install a half-old program.
+    #[cfg(target_os = "windows")]
+    if !zy_is_installed_copy() {
         return;
     }
 """)
@@ -1257,6 +1648,739 @@ const TRUSTED_UPDATE_KEYS: &[TrustedUpdateKey] = &[TrustedUpdateKey {
 }];
 """)
 
+# ---------------------------------------------------------------- 9b. 升级不能装出“半新半旧”的程序（版本 3）
+#
+# 下载的那个 exe 是个“自解压包”：双击时先把程序解压到 %LOCALAPPDATA%\<程序名小写>，再从那里运行。
+# 升级时，新版本的包也是先解压到同一个文件夹，再从那里把文件拷进安装目录。
+# 如果这时有一份程序正从这个文件夹里运行，它用着的文件就换不掉，而官方代码不检查写入是否成功，
+# 结果装进去的是“界面新、核心旧”的一套。下面三处一起把这个洞堵上。
+
+patch(RS_MAIN, "已装了同一版或更新的版本时，双击下载的 exe 直接打开已安装的那一份", r"""    hbb_common::init_log(false, &log_name);
+""", r"""    hbb_common::init_log(false, &log_name);
+
+    // ZyDesk: a plain double-click on a downloaded exe, while the same or a newer
+    // build is already installed, opens the installed program instead. Otherwise
+    // people keep running an old copy out of the unpack folder without noticing.
+    // ZY_HANDOFF makes sure this happens at most once, whatever the paths look like.
+    #[cfg(windows)]
+    if std::env::args().count() == 1
+        && std::env::var_os("ZY_HANDOFF").is_none()
+        && crate::platform::is_installed()
+        && !crate::common::zy_is_installed_copy()
+        && !crate::ui_interface::is_installed_lower_version()
+    {
+        let (_, _, _, zy_installed_exe) = crate::platform::get_install_info();
+        match std::process::Command::new(&zy_installed_exe)
+            .env("ZY_HANDOFF", "1")
+            .env_remove(crate::common::PORTABLE_APPNAME_RUNTIME_ENV_KEY)
+            .spawn()
+        {
+            Ok(_) => {
+                log::info!("Opening the installed copy instead: {}", zy_installed_exe);
+                return None;
+            }
+            Err(err) => {
+                log::warn!(
+                    "Failed to open the installed copy {}: {}",
+                    zy_installed_exe,
+                    err
+                );
+            }
+        }
+    }
+""")
+
+patch(PK_READER, "解压：写文件要报告成没成功", r"""    pub fn write_to_file(&self, prefix: &Path) {
+        let p = prefix.join(&self.path);
+""", r"""    // ZyDesk: returns false when the file could not be written, for example
+    // because a running program still has it open.
+    pub fn write_to_file(&self, prefix: &Path) -> bool {
+        let p = prefix.join(&self.path);
+""")
+
+patch(PK_READER, "解压：内容相同的文件算成功", r"""                // same, skip this file
+                println!("skip {}", &self.path);
+                return;
+""", r"""                // same, skip this file
+                println!("skip {}", &self.path);
+                return true;
+""")
+
+patch(PK_READER, "解压：写不进去就如实报告", r"""        let _ = fs::write(p, self.decompress());
+    }
+""", r"""        fs::write(p, self.decompress()).is_ok()
+    }
+""")
+
+patch(PK_MAIN, "升级：有文件没写进去就停下，不拿不完整的文件去安装", r"""    for file in reader.files.iter() {
+        file.write_to_file(&dir);
+    }
+    write_meta(&dir, ts, &metadata_paths);
+""", r"""    // ZyDesk: when unpacking for an update, stop if any file could not be written
+    // (it is still in use by a running copy). Going on would install a program
+    // that is half old and half new.
+    let mut zy_failed = 0usize;
+    for file in reader.files.iter() {
+        if !file.write_to_file(&dir) {
+            zy_failed += 1;
+        }
+    }
+    if zy_failed > 0 && _args.first().is_some_and(|arg| arg == "--update") {
+        eprintln!("update aborted: {} file(s) could not be written", zy_failed);
+        return None;
+    }
+    write_meta(&dir, ts, &metadata_paths);
+""")
+
+patch(PK_MAIN, "升级：记下这次是不是升级", r"""    let mut ui = false;
+    let reader = BinaryReader::new()?;
+""", r"""    let zy_is_update = args.first().is_some_and(|arg| arg == "--update");
+    let mut ui = false;
+    let reader = BinaryReader::new()?;
+""")
+
+patch(PK_MAIN, "升级：没解压完整就以失败退出，让发起升级的程序知道", r"""        execute(exe, args, ui);
+    }
+    Ok(())
+}
+""", r"""        execute(exe, args, ui);
+    } else if zy_is_update {
+        // ZyDesk: a failing exit code tells the program that started the update
+        // that nothing was installed, so it can say so.
+        return Err("update aborted: some files are in use".to_owned());
+    }
+    Ok(())
+}
+""")
+
+# ---------------------------------------------------------------- 9c. 自己的外观（版本 4）
+#
+# 思路：凡是能在“全局主题”里定的（颜色、圆角、按钮形状、弹窗、提示、滚动条、菜单），都在
+# common.dart 的 MyTheme 里改，这样所有窗口一起变；各个页面自己写死的样式再逐个改。
+# 这里只改外观，不改任何功能。
+
+# --- 全局：配色和几个共用的小工具
+patch(COMMON, "外观：灰色底改成带一点青色的浅灰", r"""  static const Color grayBg = Color(0xFFEFEFF2);
+""", r"""  static const Color grayBg = Color(0xFFEDF2F1);
+""")
+
+patch(COMMON, "外观：边框颜色", r"""  static const Color border = Color(0xFFCCCCCC);
+  static const Color idColor = Color(0xFF00B6F0);
+""", r"""  static const Color border = Color(0xFFCFDAD8);
+  static const Color idColor = Color(0xFF0B9A8D);
+""")
+
+patch(COMMON, "外观：被控端小窗里的 ID 颜色", r"""  static const Color cmIdColor = Color(0xFF21790B);
+""", r"""  static const Color cmIdColor = Color(0xFF065C56);
+""")
+
+patch(COMMON, "外观：共用的颜色和小工具", r"""  static const Color hoverBorder = Color(0xFF999999);
+""", r"""  static const Color hoverBorder = Color(0xFF7FA6A1);
+
+  // ---- ZyDesk look ----
+  static const Color zyInk = Color(0xFF17262A);
+  static const Color zyBrandLight = Color(0xFF4FD1C5);
+
+  /// Brand colour that stays readable on the current background.
+  static Color zyAccent(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark ? zyBrandLight : accent;
+
+  /// Background of the bar at the top of every window.
+  static Color zyChrome(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark
+          ? const Color(0xFF10201F)
+          : const Color(0xFFDCEDEA);
+
+  /// Two-tone background for a device card, picked from a fixed palette.
+  static List<Color> zyPeerColors(String key) {
+    const palette = <List<Color>>[
+      [Color(0xFF0FA396), Color(0xFF087A72)],
+      [Color(0xFF3A8FB7), Color(0xFF24688C)],
+      [Color(0xFF6C8F5A), Color(0xFF4A6E3C)],
+      [Color(0xFFC48A3A), Color(0xFF9C6420)],
+      [Color(0xFF8A76B5), Color(0xFF65548F)],
+      [Color(0xFF5E7A94), Color(0xFF42596F)],
+    ];
+    var hash = 0;
+    for (var i = 0; i < key.length; i += 1) {
+      hash = (hash * 31 + key.codeUnitAt(i)) & 0x7fffffff;
+    }
+    return palette[hash % palette.length];
+  }
+""")
+
+patch(COMMON, "外观：列表项的圆角", r"""  static const ListTileThemeData listTileTheme = ListTileThemeData(
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.all(
+        Radius.circular(5),
+      ),
+    ),
+  );
+""", r"""  static const ListTileThemeData listTileTheme = ListTileThemeData(
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.all(
+        Radius.circular(10),
+      ),
+    ),
+  );
+""")
+
+patch(COMMON, "外观：鼠标停留时的小提示", r"""    return TooltipThemeData(
+      waitDuration: Duration(seconds: 1, milliseconds: 500),
+    );
+""", r"""    return TooltipThemeData(
+      waitDuration: Duration(milliseconds: 800),
+      padding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      textStyle: TextStyle(color: Colors.white, fontSize: 12),
+      decoration: BoxDecoration(
+        color: Color(0xF0143432),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: Color(0x404FD1C5)),
+      ),
+    );
+""")
+
+patch(COMMON, "外观：滚动条细一点、两头圆", r"""    thickness: MaterialStateProperty.all(6),
+""", r"""    thickness: MaterialStateProperty.all(5),
+    radius: Radius.circular(3),
+""")
+
+# --- 全局：浅色主题
+patch(COMMON, "外观（浅色）：鼠标停留的底色", r"""    hoverColor: Color.fromARGB(255, 224, 224, 224),
+""", r"""    hoverColor: Color(0xFFDFEBE9),
+""")
+
+patch(COMMON, "外观（浅色）：弹窗", r"""    dialogTheme: DialogTheme(
+      elevation: 15,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18.0),
+        side: BorderSide(
+          width: 1,
+          color: grayBg,
+        ),
+      ),
+    ),
+""", r"""    dialogTheme: DialogTheme(
+      elevation: 12,
+      titleTextStyle: TextStyle(
+          fontSize: 17, fontWeight: FontWeight.w600, color: zyInk),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14.0),
+        side: BorderSide(
+          width: 1,
+          color: Color(0xFFD5E0DE),
+        ),
+      ),
+    ),
+""")
+
+patch(COMMON, "外观：输入框的圆角（浅色、深色各一处）", r"""            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(8),
+            ),
+          )
+        : null,
+""", r"""            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(10),
+            ),
+          )
+        : null,
+""", count=2)
+
+patch(COMMON, "外观（浅色）：文字颜色", r"""        titleLarge: TextStyle(fontSize: 19, color: Colors.black87),
+        titleSmall: TextStyle(fontSize: 14, color: Colors.black87),
+        bodySmall: TextStyle(fontSize: 12, color: Colors.black87, height: 1.25),
+        bodyMedium:
+            TextStyle(fontSize: 14, color: Colors.black87, height: 1.25),
+""", r"""        titleLarge: TextStyle(fontSize: 19, color: MyTheme.zyInk),
+        titleSmall: TextStyle(fontSize: 14, color: MyTheme.zyInk),
+        bodySmall: TextStyle(fontSize: 12, color: MyTheme.zyInk, height: 1.25),
+        bodyMedium:
+            TextStyle(fontSize: 14, color: MyTheme.zyInk, height: 1.25),
+""")
+
+patch(COMMON, "外观（浅色）：输入框里的提示字", r"""    hintColor: Color(0xFFAAAAAA),
+""", r"""    hintColor: Color(0xFF9FB1AE),
+""")
+
+patch(COMMON, "外观：文字按钮两头圆（浅色、深色各一处）", r"""              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18.0),
+              ),
+            ),
+          )
+        : mobileTextButtonTheme,
+""", r"""              shape: const StadiumBorder(),
+            ),
+          )
+        : mobileTextButtonTheme,
+""", count=2)
+
+patch(COMMON, "外观：主按钮和描边按钮两头圆（浅色、深色各两处）", r"""        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8.0),
+        ),
+      ),
+    ),
+""", r"""        shape: const StadiumBorder(),
+      ),
+    ),
+""", count=4)
+
+patch(COMMON, "外观：主按钮不要阴影（浅色、深色各一处）", r"""      style: ElevatedButton.styleFrom(
+        backgroundColor: MyTheme.accent,
+""", r"""      style: ElevatedButton.styleFrom(
+        elevation: 0,
+        backgroundColor: MyTheme.accent,
+""", count=2)
+
+patch(COMMON, "外观（浅色）：描边按钮", r"""        backgroundColor: grayBg,
+        foregroundColor: Colors.black87,
+""", r"""        backgroundColor: Colors.white,
+        foregroundColor: MyTheme.zyInk,
+        side: BorderSide(color: Color(0xFFBFD0CD)),
+""")
+
+patch(COMMON, "外观（浅色）：右键菜单的圆角", r"""          borderRadius: BorderRadius.all(Radius.circular(8.0)),
+        )),
+  ).copyWith(
+    extensions: <ThemeExtension<dynamic>>[
+      ColorThemeExtension.light,
+""", r"""          borderRadius: BorderRadius.all(Radius.circular(12.0)),
+        )),
+  ).copyWith(
+    extensions: <ThemeExtension<dynamic>>[
+      ColorThemeExtension.light,
+""")
+
+patch(COMMON, "外观（浅色）：各处细边框和高亮", r"""    border: Color(0xFFCCCCCC),
+    border2: Color(0xFFBBBBBB),
+    border3: Colors.black26,
+    highlight: Color(0xFFE5E5E5),
+""", r"""    border: Color(0xFFCFDAD8),
+    border2: Color(0xFFB7C7C4),
+    border3: Colors.black26,
+    highlight: Color(0xFFDFEBE9),
+""")
+
+# --- 全局：深色主题
+patch(COMMON, "外观（深色）：鼠标停留的底色", r"""    hoverColor: Color.fromARGB(255, 45, 46, 53),
+    scaffoldBackgroundColor: Color(0xFF18191E),
+    dialogBackgroundColor: Color(0xFF18191E),
+""", r"""    hoverColor: Color(0xFF243234),
+    scaffoldBackgroundColor: Color(0xFF12191B),
+    dialogBackgroundColor: Color(0xFF12191B),
+""")
+
+patch(COMMON, "外观（深色）：弹窗", r"""    dialogTheme: DialogTheme(
+      elevation: 15,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18.0),
+        side: BorderSide(
+          width: 1,
+          color: Color(0xFF24252B),
+        ),
+      ),
+    ),
+""", r"""    dialogTheme: DialogTheme(
+      elevation: 12,
+      titleTextStyle: TextStyle(
+          fontSize: 17, fontWeight: FontWeight.w600, color: Color(0xFFE6EEED)),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14.0),
+        side: BorderSide(
+          width: 1,
+          color: Color(0xFF2A3836),
+        ),
+      ),
+    ),
+""")
+
+patch(COMMON, "外观（深色）：输入框底色", r"""            fillColor: Color(0xFF24252B),
+""", r"""            fillColor: Color(0xFF1C2729),
+""")
+
+patch(COMMON, "外观（深色）：卡片底色", r"""    cardColor: Color(0xFF24252B),
+""", r"""    cardColor: Color(0xFF1C2729),
+""")
+
+patch(COMMON, "外观（深色）：描边按钮底色", r"""        backgroundColor: Color(0xFF24252B),
+        side: BorderSide(color: Colors.white12, width: 0.5),
+""", r"""        backgroundColor: Color(0xFF1C2729),
+        side: BorderSide(color: Colors.white24, width: 0.5),
+""")
+
+patch(COMMON, "外观（深色）：侧栏底色", r"""      background: Color(0xFF24252B),
+    ),
+""", r"""      background: Color(0xFF1C2729),
+    ),
+""")
+
+patch(COMMON, "外观（深色）：右键菜单的圆角", r"""      borderRadius: BorderRadius.all(Radius.circular(8.0)),
+    )),
+  ).copyWith(
+    extensions: <ThemeExtension<dynamic>>[
+      ColorThemeExtension.dark,
+""", r"""      borderRadius: BorderRadius.all(Radius.circular(12.0)),
+    )),
+  ).copyWith(
+    extensions: <ThemeExtension<dynamic>>[
+      ColorThemeExtension.dark,
+""")
+
+patch(COMMON, "外观（深色）：远程工具栏的底色", r"""            backgroundColor: MaterialStatePropertyAll(Color(0xFF121212)))),
+""", r"""            backgroundColor: MaterialStatePropertyAll(Color(0xFF101A1A)))),
+""")
+
+# --- 每个窗口顶上的那一条（标题栏 + 标签）
+patch(TABBAR, "标题栏：换成自己的底色", r"""                SizedBox(
+                  height:
+                      showBottomDivider ? _kTabBarHeight - 1 : _kTabBarHeight,
+                  child: _buildBar(),
+                ),
+""", r"""                SizedBox(
+                  height:
+                      showBottomDivider ? _kTabBarHeight - 1 : _kTabBarHeight,
+                  // ZyDesk: the bar at the top of every window has its own tint.
+                  // A Material (not a plain coloured box), so the hover and press
+                  // effects of the buttons in the bar are drawn on top of the tint.
+                  child: Material(
+                    color: MyTheme.zyChrome(context),
+                    child: _buildBar(),
+                  ),
+                ),
+""")
+
+patch(TABBAR, "标题栏：显示自己的软件名字", r"""                            child: const Text(
+                              "RustDesk",
+                              style: TextStyle(fontSize: 13),
+                            ).marginOnly(left: 2))
+""", r"""                            child: Text(
+                              bind.mainGetAppNameSync(),
+                              style: const TextStyle(fontSize: 13),
+                            ).marginOnly(left: 2))
+""")
+
+patch(TABBAR, "标题栏（浅色）：标签和图标的颜色", r"""      selectedTabIconColor: MyTheme.accent,
+      unSelectedTabIconColor: Color.fromARGB(255, 162, 203, 241),
+      selectedTextColor: Colors.black,
+      unSelectedTextColor: Color.fromARGB(255, 112, 112, 112),
+      selectedIconColor: Color.fromARGB(255, 26, 26, 26),
+      unSelectedIconColor: Color.fromARGB(255, 96, 96, 96),
+      dividerColor: Color.fromARGB(255, 238, 238, 238),
+      hoverColor: Colors.white54,
+      closeHoverColor: Colors.white,
+      selectedTabBackgroundColor: Colors.white54);
+""", r"""      selectedTabIconColor: MyTheme.accent,
+      unSelectedTabIconColor: Color(0xFF8FBFB9),
+      selectedTextColor: Color(0xFF0E2B29),
+      unSelectedTextColor: Color(0xFF55706D),
+      selectedIconColor: Color(0xFF0E2B29),
+      unSelectedIconColor: Color(0xFF3F5C59),
+      dividerColor: Color(0xFFC3DAD6),
+      hoverColor: Color(0x99FFFFFF),
+      closeHoverColor: Colors.white,
+      selectedTabBackgroundColor: Colors.white);
+""")
+
+patch(TABBAR, "标题栏（深色）：标签和图标的颜色", r"""      selectedTabIconColor: MyTheme.accent,
+      unSelectedTabIconColor: Color.fromARGB(255, 30, 65, 98),
+      selectedTextColor: Colors.white,
+      unSelectedTextColor: Color.fromARGB(255, 192, 192, 192),
+      selectedIconColor: Color.fromARGB(255, 192, 192, 192),
+      unSelectedIconColor: Color.fromARGB(255, 255, 255, 255),
+      dividerColor: Color.fromARGB(255, 64, 64, 64),
+      hoverColor: Colors.black26,
+      closeHoverColor: Colors.black,
+      selectedTabBackgroundColor: Colors.black26);
+""", r"""      selectedTabIconColor: MyTheme.zyBrandLight,
+      unSelectedTabIconColor: Color(0xFF2E5C58),
+      selectedTextColor: Colors.white,
+      unSelectedTextColor: Color.fromARGB(255, 192, 192, 192),
+      selectedIconColor: Color.fromARGB(255, 192, 192, 192),
+      unSelectedIconColor: Color.fromARGB(255, 255, 255, 255),
+      dividerColor: Color(0xFF233634),
+      hoverColor: Color(0x24FFFFFF),
+      closeHoverColor: Colors.black,
+      selectedTabBackgroundColor: Color(0x33FFFFFF));
+""")
+
+# --- 设备列表
+patch(PEERTAB, "设备列表：选中的分类用主色", r"""          final color = selected
+              ? MyTheme.tabbar(context).selectedTextColor
+              : MyTheme.tabbar(context).unSelectedTextColor
+""", r"""          final color = selected
+              ? MyTheme.zyAccent(context)
+              : MyTheme.tabbar(context).unSelectedTextColor
+""")
+
+patch(CARD, "设备卡片：圆角", r"""  final double _cardRadius = 16;
+  final double _tileRadius = 5;
+""", r"""  final double _cardRadius = 14;
+  final double _tileRadius = 10;
+""")
+
+patch(CARD, "设备卡片（列表样式）：自己的一组渐变色", r"""            decoration: BoxDecoration(
+              color: str2color('${peer.id}${peer.platform}', 0x7f),
+              borderRadius: isPortrait
+""", r"""            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: MyTheme.zyPeerColors('${peer.id}${peer.platform}'),
+              ),
+              borderRadius: isPortrait
+""")
+
+patch(CARD, "设备卡片（方块样式）：自己的一组渐变色", r"""                Expanded(
+                  child: Container(
+                    color: str2color('${peer.id}${peer.platform}', 0x7f),
+                    child: Row(
+""", r"""                Expanded(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors:
+                            MyTheme.zyPeerColors('${peer.id}${peer.platform}'),
+                      ),
+                    ),
+                    child: Row(
+""")
+
+patch(CARD, "设备卡片：在线是绿点，不在线是灰点", r"""              radius: 3, backgroundColor: online ? Colors.green : kColorWarn)));
+""", r"""              radius: 3,
+              backgroundColor:
+                  online ? const Color(0xFF1E9E6A) : Colors.grey)));
+""")
+
+# --- 设置页
+patch(SETTING, "设置页：标题加粗", r"""        color: _accentColor,
+        fontSize: _kTitleFontSize,
+        fontWeight: FontWeight.w400,
+""", r"""        color: _accentColor,
+        fontSize: _kTitleFontSize,
+        fontWeight: FontWeight.w700,
+""")
+
+patch(SETTING, "设置页：左边的分类改成圆角条", r"""      return SizedBox(
+        width: _kTabWidth,
+        height: _kTabHeight,
+        child: InkWell(
+          onTap: () {
+            if (selectedTab.value != tab.key) {
+              int index = DesktopSettingPage.tabKeys.indexOf(tab.key);
+              if (index == -1) {
+                return;
+              }
+              controller.jumpToPage(index);
+            }
+            selectedTab.value = tab.key;
+          },
+          child: Row(children: [
+            Container(
+              width: 4,
+              height: _kTabHeight * 0.7,
+              color: selected ? _accentColor : null,
+            ),
+            Icon(
+              selected ? tab.selected : tab.unselected,
+              color: selected ? _accentColor : null,
+              size: 20,
+            ).marginOnly(left: 13, right: 10),
+            Text(
+              translate(tab.label),
+              style: TextStyle(
+                  color: selected ? _accentColor : null,
+                  fontWeight: FontWeight.w400,
+                  fontSize: _kContentFontSize),
+            ),
+          ]),
+        ),
+      );
+""", r"""      // ZyDesk: rounded entries, the selected one filled with a light tint.
+      final Color zyColor = MyTheme.zyAccent(context);
+      return SizedBox(
+        width: _kTabWidth,
+        height: _kTabHeight,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(10),
+            onTap: () {
+              if (selectedTab.value != tab.key) {
+                int index = DesktopSettingPage.tabKeys.indexOf(tab.key);
+                if (index == -1) {
+                  return;
+                }
+                controller.jumpToPage(index);
+              }
+              selectedTab.value = tab.key;
+            },
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              decoration: BoxDecoration(
+                color: selected ? zyColor.withOpacity(0.12) : null,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Row(children: [
+                Icon(
+                  selected ? tab.selected : tab.unselected,
+                  color: selected ? zyColor : null,
+                  size: 20,
+                ).marginOnly(right: 10),
+                Expanded(
+                  child: Text(
+                    translate(tab.label),
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                        color: selected ? zyColor : null,
+                        fontWeight:
+                            selected ? FontWeight.w600 : FontWeight.w400,
+                        fontSize: _kContentFontSize),
+                  ),
+                ),
+              ]),
+            ),
+          ),
+        ),
+      );
+""")
+
+patch(SETTING, "设置页：每一组设置改成描边的圆角块", r"""          child: Card(
+            child: Column(
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                        child: Text(
+                      translate(title),
+                      textAlign: TextAlign.start,
+                      style: const TextStyle(
+                        fontSize: _kTitleFontSize,
+                      ),
+                    )),
+                    ...?title_suffix
+                  ],
+                ).marginOnly(left: _kContentHMargin, top: 10, bottom: 10),
+                ...children
+                    .map((e) => e.marginOnly(top: 4, right: _kContentHMargin)),
+              ],
+            ).marginOnly(bottom: 10),
+          ).marginOnly(left: _kCardLeftMargin, top: 15),
+""", r"""          // ZyDesk: an outlined, rounded block with a small coloured mark in
+          // front of its title, instead of the grey card.
+          child: Builder(builder: (context) {
+            return Material(
+              color: Theme.of(context).cardColor.withOpacity(0.35),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: BorderSide(color: Theme.of(context).dividerColor),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 4,
+                        height: 16,
+                        decoration: BoxDecoration(
+                          color: MyTheme.accent,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ).marginOnly(right: 8),
+                      Expanded(
+                          child: Text(
+                        translate(title),
+                        textAlign: TextAlign.start,
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      )),
+                      ...?title_suffix
+                    ],
+                  ).marginOnly(left: _kContentHMargin, top: 12, bottom: 8),
+                  ...children.map(
+                      (e) => e.marginOnly(top: 4, right: _kContentHMargin)),
+                ],
+              ).marginOnly(bottom: 10),
+            );
+          }).marginOnly(left: _kCardLeftMargin, top: 15),
+""")
+
+# --- 远程时顶上的工具栏
+patch(TOOLBAR, "远程工具栏：按钮的底色", r"""  static Color inactiveColor = Colors.grey[800]!;
+  static Color hoverInactiveColor = Colors.grey[850]!;
+""", r"""  // ZyDesk: round buttons in the brand's dark tone.
+  static Color inactiveColor = const Color(0xFF29423F);
+  static Color hoverInactiveColor = const Color(0xFF1D302E);
+""")
+
+patch(TOOLBAR, "远程工具栏：按钮改成圆形", r"""  static const double iconRadius = 8;
+""", r"""  static const double iconRadius = 16;
+""")
+
+patch(TOOLBAR, "远程工具栏：菜单的圆角", r"""  static double menuBorderRadius = isWindows ? 5.0 : 7.0;
+""", r"""  static double menuBorderRadius = 10.0;
+""")
+
+patch(TOOLBAR, "远程工具栏：菜单项的圆角", r"""  static const double menuButtonBorderRadius = 3.0;
+""", r"""  static const double menuButtonBorderRadius = 6.0;
+""")
+
+# --- 被控端的小窗（有人连进来时弹出的那个）
+patch(CMPAGE, "被控端小窗：顶部换成自己的颜色", r"""            Color(0xff00bfe1),
+            Color(0xff0071ff),
+""", r"""            Color(0xFF12B3A4),
+            Color(0xFF087A72),
+""")
+
+# --- 安装页
+patch(INSTALL, "安装页：自己的标题", r"""              Text(translate('Installation'),
+                  style: Theme.of(context).textTheme.headlineMedium),
+""", r"""              // ZyDesk: own heading with the logo.
+              Row(
+                children: [
+                  loadIcon(40),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Text(
+                      '${translate('Installation')} $appName',
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 24, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                ],
+              ),
+""")
+
+patch(INSTALL, "安装页：许可协议链接指向本软件的许可证", r"""'https://rustdesk.com/privacy.html'""",
+      r"""'https://www.gnu.org/licenses/agpl-3.0.html'""", count=2)
+
+patch(INSTALL, "安装页：说明框的颜色", r"""                    color: isDarkTheme
+                        ? Color.fromARGB(135, 87, 87, 90)
+                        : Colors.grey[100],
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: Colors.grey),
+""", r"""                    color: isDarkTheme
+                        ? const Color(0xFF16302D)
+                        : const Color(0xFFE6F3F1),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: MyTheme.accent.withOpacity(0.35)),
+""")
+
+# --- 升级时的下载进度条
+patch(UPDPROG, "升级：下载进度条换成自己的颜色和粗细", r"""      minHeight: 20,
+      borderRadius: BorderRadius.circular(5),
+      backgroundColor: Colors.grey[300],
+      valueColor: const AlwaysStoppedAnimation<Color>(Colors.blue),
+""", r"""      minHeight: 10,
+      borderRadius: BorderRadius.circular(5),
+      backgroundColor: MyTheme.accent.withOpacity(0.18),
+      valueColor: const AlwaysStoppedAnimation<Color>(MyTheme.accent),
+""")
+
 # ---------------------------------------------------------------- 10. 中文翻译
 
 # 界面代码里写的是英文（左边），中文界面显示右边；别的语言显示英文原文。
@@ -1288,6 +2412,8 @@ CN_NEW = [
     ("Membership and the high-speed channel are under development.",
      "会员和高速通道正在开发中。"),
     ("New version available", "发现新版本"),
+    ("Finish the update", "把升级做完"),
+    ("Some program files were not replaced by the last update. Update again to finish it.", "上次升级时有些程序文件没有换成功。再升级一次就能补齐。"),
     ("Current version", "当前版本"),
     ("New version", "新版本"),
     ("Later", "以后再说"),
@@ -1295,6 +2421,16 @@ CN_NEW = [
     # 升级装完后右下角弹出的那条系统通知
     ("Updated successfully!", "升级成功！"),
     ("Update failed!", "升级失败！"),
+    # 版本 4：右下角菜单、安装提示
+    ("Open main window", "打开主界面"),
+    ("Install on this computer", "安装到这台电脑"),
+    ("Upgrade the installed version", "升级已安装的版本"),
+    ("Install now", "立即安装"),
+    ("Upgrade now", "立即升级"),
+    ("Install it to keep it running in the background with an icon next to the clock, to start with Windows and to update itself. Opened like this, it stops completely when the window is closed.",
+     "安装之后，右下角会有图标，关掉窗口也会留在后台，还能开机自启、自动升级。像现在这样直接打开的，关掉窗口就全部退出了。"),
+    ("An older version is installed on this computer. Upgrade it to use this version from now on.",
+     "这台电脑上装的是旧版本。升级之后，以后打开的就是这个新版本。"),
 ]
 
 # 已有的中文说法，换成和新界面一致的叫法：（英文原文，原来的中文，新的中文）
@@ -1308,6 +2444,8 @@ CN_CHANGE = [
     ("Recent sessions", "最近访问过", "最近连过"),
     ("Service is not running", "服务未运行", "已暂停，别人暂时不能远程这台电脑"),
     ("Start service", "启动服务", "恢复"),
+    # 版本 4：鼠标停在右下角图标上时显示的那句话
+    ("Service is running", "服务正在运行", "正在后台运行"),
 ]
 
 CN_ANCHOR = "    ].iter().cloned().collect();\n"
