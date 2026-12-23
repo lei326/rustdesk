@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 改动脚本（版本 4）。
+"""ZyDesk 改动脚本（版本 5）。
 
 编译时由 my-windows-build.yml 调用，直接修改官方源码：
   1. 主色从蓝色改成青绿色
-  2. 主界面换成新布局：左侧菜单 + “这台电脑”卡片 + “远程另一台电脑”卡片 + 设备列表
+  2. 主界面换成新布局：左侧菜单 + “本设备”卡片 + “远程控制设备”卡片 + 设备列表
   3. 设备卡片上加一个小铅笔，可以给设备随便起备注名
   4. “关于”页：开源说明收进“开源许可”入口，点开才显示
   5. 主窗口最小 900x600（新布局需要更宽的窗口）
   6. 新界面文字的中文翻译
-  7. （版本 2）“允许别人远程这台电脑”开关：后台服务在运行时只是暂停/恢复，
+  7. （版本 2）“允许远程本设备”开关：后台服务在运行时只是暂停/恢复，
      不再卸掉服务，所以窗口不会关掉重开；右下角菜单里不再有“停止服务”
   8. （版本 2）自动升级：去自己的服务器检查新版本、只认自己的签名钥匙、
-     有新版本时弹窗提示，点“立即升级”就自动下载安装
+     有新版本时弹窗提示，点“立即更新”就自动下载安装
   9. （版本 3）修正“升级后还提示同一个版本”：
      - 只有已安装的那一份才检查升级。双击下载的 exe 打开的那一份运行在临时解压
        文件夹里，从它发起升级会和升级程序抢同一个文件夹，装出半新半旧的程序
@@ -24,10 +24,20 @@
      - 右下角菜单：打开主界面 / 退出。退出 = 暂停被远程 + 关掉窗口 + 图标消失，
        不卸载后台服务，所以不需要管理员确认；下次打开软件（或开机登录）自动恢复。
        自己用主界面上的开关关掉的，不会被自动打开
-     - 没安装（或装的是旧版）时，打开后提示安装/升级
+     - （版本 5 起，没安装或装的是旧版时不再弹提示，改成直接进入安装界面，见第 12 条）
      - 升级提示里“当前版本”和“新版本”相同时，改成说明“上次升级没换完整，再升级一次”
  11. （版本 4）整体换成自己的外观：标题栏、按钮、输入框、弹窗、提示、菜单、滚动条、
      设置页、设备卡片、远程工具栏、被控端小窗、安装页、升级进度条
+ 12. （版本 5）安装流程改成常见的样子：
+     - 双击下载的 exe：没装过 -> 直接进入安装界面；装的是旧版 -> 进入安装界面（按钮是
+       “立即更新”）；装的是同一版或更新的 -> 直接打开已安装的那一份
+     - 安装界面：图标、名字、版本号、一个主按钮；“自定义安装”里才是安装位置和快捷方式；
+       旁边是“免安装运行”
+     - 在系统的权限确认框里点了“否”、或者安装没成功，会回到安装界面，不再直接消失
+     - “程序和功能”里显示的版本号改成自己的版本号；系统提示框的标题改成软件自己的名字
+ 13. （版本 5）全套用语换成行业里通用的说法：本设备、设备代码、临时密码、安全密码、
+     允许远程本设备、远程控制设备、连接、最近连接、隐私屏、立即更新、暂不更新……
+     升级/更新统一叫“更新”。空列表不再显示哭脸图标
 
 每一处都是“找到原文 -> 换成新文”。原文找不到、或者次数不对时，脚本会报错停下，
 不会编出改了一半的东西。它只改这次编译用的临时副本，不改仓库里的源码。
@@ -43,7 +53,7 @@ import os
 import re
 import sys
 
-UI_VERSION = "4"
+UI_VERSION = "5"
 
 ROOT = os.environ.get("ZY_ROOT", ".")
 
@@ -70,6 +80,8 @@ TOOLBAR = "flutter/lib/desktop/widgets/remote_toolbar.dart"
 CMPAGE = "flutter/lib/desktop/pages/server_page.dart"
 INSTALL = "flutter/lib/desktop/pages/install_page.dart"
 UPDPROG = "flutter/lib/desktop/widgets/update_progress.dart"
+PEERSVIEW = "flutter/lib/common/widgets/peers_view.dart"
+RUNNER = "flutter/windows/runner/main.cpp"
 
 PATCHES = []
 
@@ -154,7 +166,6 @@ patch(HOME, "主界面：启动时留意有没有新版本", r"""    super.initS
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _zyPromptUpdate(stateGlobal.updateUrl.value);
-      _zyPromptInstall();
     });
     _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
 """)
@@ -181,6 +192,24 @@ patch(HOME, "主界面：升级卡片不再链接到 RustDesk 的发布页", r""
 """, r"""          closeButton: true,
           help: null,
           link: null);
+""")
+
+patch(HOME, "主界面：更新卡片的按钮文字", r"""      String btnText = isToUpdate ? 'Update' : 'Download';
+""", r"""      String btnText = isToUpdate ? 'Update now' : 'Download';
+""")
+
+patch(HOME, "主界面：更新卡片的标题和内容", r"""      return buildInstallCard(
+          "Status",
+          "${translate("new-version-of-{${bind.mainGetAppNameSync()}}-tip")} (${bind.mainGetNewVersion()}).",
+          btnText,
+""", r"""      return buildInstallCard(
+          "New version available",
+          "${translate('New version')} ${bind.mainGetNewVersion()}",
+          btnText,
+""")
+
+patch(HOME, "主界面：“已安装的版本较旧”卡片的标题", r"""            "Status", "Your installation is lower version.", "Click to upgrade",
+""", r"""            "Prompt", "Your installation is lower version.", "Click to upgrade",
 """)
 
 patch(HOME, "主界面：使用新布局", r"""    super.build(context);
@@ -421,8 +450,8 @@ patch(HOME, "主界面：新布局的代码", r"""  buildRightPane(BuildContext 
               ),
               Obx(() {
                 final bool stopped = svcStopped.value;
-                final bool ready =
-                    stateGlobal.svcStatus.value == SvcStatus.ready;
+                final SvcStatus status = stateGlobal.svcStatus.value;
+                final bool ready = status == SvcStatus.ready;
                 final Color c = (!stopped && ready)
                     ? const Color(0xFF1E9E6A)
                     : Colors.grey;
@@ -439,7 +468,11 @@ patch(HOME, "主界面：新布局的代码", r"""  buildRightPane(BuildContext 
                     Text(
                       translate(stopped
                           ? 'Paused'
-                          : (ready ? 'Can be controlled' : 'Not ready')),
+                          : (ready
+                              ? 'Online'
+                              : (status == SvcStatus.connecting
+                                  ? 'Getting ready'
+                                  : 'Offline'))),
                       style: TextStyle(fontSize: 13, color: c),
                     ),
                   ],
@@ -582,40 +615,6 @@ patch(HOME, "主界面：新布局的代码", r"""  buildRightPane(BuildContext 
     );
   }
 
-  /// ZyDesk: a copy that is not installed has no tray icon, stops when its window
-  /// is closed and cannot update itself. Say so once per start and offer to install.
-  void _zyPromptInstall() {
-    if (!mounted || !isWindows || bind.isDisableInstallation()) {
-      return;
-    }
-    final bool installed = bind.mainIsInstalled();
-    final bool lower = installed && bind.mainIsInstalledLowerVersion();
-    if (installed && !lower) {
-      return;
-    }
-    msgBoxCommon(
-        gFFI.dialogManager,
-        lower ? 'Upgrade the installed version' : 'Install on this computer',
-        Text(translate(lower
-            ? 'An older version is installed on this computer. Upgrade it to use this version from now on.'
-            : 'Install it to keep it running in the background with an icon next to the clock, to start with Windows and to update itself. Opened like this, it stops completely when the window is closed.')),
-        [
-          dialogButton('Later', isOutline: true, onPressed: () {
-            gFFI.dialogManager.dismissAll();
-          }),
-          dialogButton(lower ? 'Upgrade now' : 'Install now',
-              onPressed: () async {
-            gFFI.dialogManager.dismissAll();
-            await rustDeskWinManager.closeAllSubWindows();
-            if (lower) {
-              bind.mainUpdateMe();
-            } else {
-              bind.mainGotoInstall();
-            }
-          }),
-        ]);
-  }
-
   /// ZyDesk: tell the user once per start that a newer version is published.
   void _zyPromptUpdate(String url) {
     if (!mounted || _zyUpdatePrompted || url.isEmpty) {
@@ -633,11 +632,11 @@ patch(HOME, "主界面：新布局的代码", r"""  buildRightPane(BuildContext 
     final bool repair = newVersion == kZyVersion;
     msgBoxCommon(
         gFFI.dialogManager,
-        repair ? 'Finish the update' : 'New version available',
+        repair ? 'Repair installation' : 'New version available',
         Text(repair
             ? translate(
-                'Some program files were not replaced by the last update. Update again to finish it.')
-            : '${translate('Current version')}: $kZyVersion\n${translate('New version')}: $newVersion'),
+                'The last update did not finish and some program files are still the old version. Update again to repair.')
+            : '${translate('Current version')} $kZyVersion\n${translate('New version')} $newVersion'),
         [
           dialogButton('Later', isOutline: true, onPressed: () {
             gFFI.dialogManager.dismissAll();
@@ -880,7 +879,7 @@ patch(CONN, "连接页：大号“开始远程”按钮", r"""            Paddin
                       onPressed: () {
                         _zyConnect();
                       },
-                      child: Text(translate("Start remote control")),
+                      child: Text(translate("Connect")),
                     ),
                   ),
                 ),
@@ -1037,7 +1036,7 @@ patch(SETTING, "关于页：开源许可入口", r"""              InkWell(
                     .marginSymmetric(vertical: 4.0),
               InkWell(
                 onTap: () {
-                  _zyShowLicenses();
+                  _zyShowLicenses(version);
                 },
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -1059,7 +1058,7 @@ patch(SETTING, "关于页：开源许可弹窗", r"""class _AboutState extends S
   Widget build(BuildContext context) {
 """, r"""class _AboutState extends State<_About> {
   /// ZyDesk: the notices the licence asks for, one click away.
-  void _zyShowLicenses() {
+  void _zyShowLicenses(String coreVersion) {
     final appName = bind.mainGetAppNameSync();
     const sourceUrl = '__ZY_SOURCE_URL__';
     const licenseUrl = 'https://www.gnu.org/licenses/agpl-3.0.html';
@@ -1072,7 +1071,7 @@ patch(SETTING, "关于页：开源许可弹窗", r"""class _AboutState extends S
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                  '$appName ${translate('is based on the open-source software')} RustDesk ${translate('with modifications.')}'),
+                  '$appName ${translate('is based on the open-source software')} RustDesk $coreVersion ${translate('with modifications.')}'),
               const SizedBox(height: 8),
               Text(
                   'RustDesk: Copyright \u00A9 ${DateTime.now().toString().substring(0, 4)} Purslane Tech Pte. Ltd.'),
@@ -1102,7 +1101,7 @@ patch(SETTING, "关于页：开源许可弹窗", r"""class _AboutState extends S
 """)
 
 patch(SETTING, "关于页：显示自己的版本号", r"""                  child: Text('${translate('Version')}: $version')
-""", r"""                  child: Text('${translate('Version')}: $kZyVersion ($version)')
+""", r"""                  child: Text('${translate('Version')}: $kZyVersion')
 """)
 
 patch(SETTING, "设置页：暂不提供“后台静默自动更新”这个选项", r"""    final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||
@@ -1520,6 +1519,25 @@ pub(crate) fn zy_is_installed_copy() -> bool {
     }
 }
 
+/// True when a plain double-click on the downloaded single-file exe should open the
+/// setup window: this build is not installed yet, or an older one is. (With the same
+/// or a newer build installed, core_main opens the installed program instead.)
+#[cfg(target_os = "windows")]
+pub(crate) fn zy_wants_setup() -> bool {
+    // Only a plain double-click, and only when started by the single-file exe, which
+    // passes its own file name in this variable.
+    if std::env::args().count() != 1
+        || std::env::var_os(PORTABLE_APPNAME_RUNTIME_ENV_KEY).is_none()
+        || config::is_disable_installation()
+    {
+        return false;
+    }
+    if zy_is_installed_copy() {
+        return false;
+    }
+    !crate::platform::is_installed() || crate::ui_interface::is_installed_lower_version()
+}
+
 pub fn check_software_update() {
     // ZyDesk: renamed builds check too, against our own update server.
     if zy_update_base().is_none() {
@@ -1650,10 +1668,77 @@ const TRUSTED_UPDATE_KEYS: &[TrustedUpdateKey] = &[TrustedUpdateKey {
 
 # ---------------------------------------------------------------- 9b. 升级不能装出“半新半旧”的程序（版本 3）
 #
+# （版本 5）同一处再加一条：没装过、或者装的是旧版时，双击下载的 exe 直接进入安装界面。
+#
 # 下载的那个 exe 是个“自解压包”：双击时先把程序解压到 %LOCALAPPDATA%\<程序名小写>，再从那里运行。
 # 升级时，新版本的包也是先解压到同一个文件夹，再从那里把文件拷进安装目录。
 # 如果这时有一份程序正从这个文件夹里运行，它用着的文件就换不掉，而官方代码不检查写入是否成功，
 # 结果装进去的是“界面新、核心旧”的一套。下面三处一起把这个洞堵上。
+
+patch(RS_MAIN, "没装过或装的是旧版时，双击下载的 exe 直接进入安装界面", r"""    let click_setup = cfg!(windows) && args.is_empty() && crate::common::is_setup(&arg_exe);
+""", r"""    // ZyDesk: a plain double-click on the downloaded exe opens the setup window when
+    // this build is not installed yet, or an older one is. The setup window is started
+    // as a new process with `--install` on its command line, the same way the "Install"
+    // button opens it: the window code goes by the real command line to give the setup
+    // window its own title, to bring it to the front, and to let it open while a window
+    // of an older installed version still exists (which would otherwise just be shown).
+    #[cfg(windows)]
+    if crate::common::zy_wants_setup() && crate::run_me(vec!["--install"]).is_ok() {
+        return None;
+    }
+    let click_setup = cfg!(windows) && args.is_empty() && crate::common::is_setup(&arg_exe);
+""")
+
+patch(RS_UI, "安装：点了“否”或安装没成功时，回到安装界面", r"""#[inline]
+pub fn install_me(_options: String, _path: String, _silent: bool, _debug: bool) {
+""", r"""/// ZyDesk: tell the setup window that the installation did not go through.
+#[cfg(all(windows, feature = "flutter"))]
+fn zy_notify_setup_stopped() -> bool {
+    let mut m = std::collections::HashMap::new();
+    m.insert("name", "zy_install_stopped");
+    match serde_json::to_string(&m) {
+        Ok(data) => {
+            crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, data) == Some(true)
+        }
+        Err(_) => false,
+    }
+}
+
+#[inline]
+pub fn install_me(_options: String, _path: String, _silent: bool, _debug: bool) {
+""")
+
+patch(RS_UI, "安装：失败提示用中文，并留在安装界面", r"""                crate::platform::windows::message_box(&format!("Installation failed:\n{err:#}!"));
+            }
+        }
+        std::process::exit(0);
+""", r"""                crate::platform::windows::message_box(&format!(
+                    "{}\n\n{err:#}!",
+                    crate::lang::translate("Installation failed, please try again.".to_owned())
+                ));
+            }
+            // ZyDesk: after a declined permission prompt or a failed installation,
+            // stay on the setup window so the user can simply try again.
+            #[cfg(feature = "flutter")]
+            {
+                if !_silent && zy_notify_setup_stopped() {
+                    return;
+                }
+            }
+        }
+        std::process::exit(0);
+""")
+
+patch(RS_WIN, "系统提示框的标题用软件自己的名字", r"""    let caption = "RustDesk Output"
+        .encode_utf16()
+""", r"""    // ZyDesk: the message box carries the program's own name.
+    let caption = crate::get_app_name()
+        .encode_utf16()
+""")
+
+patch(RS_WIN, "“程序和功能”里显示自己的版本号（安装、更新各一处）", r"""reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{version}\"
+""", r"""reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"__ZY_VERSION__\"
+""", count=2)
 
 patch(RS_MAIN, "已装了同一版或更新的版本时，双击下载的 exe 直接打开已安装的那一份", r"""    hbb_common::init_log(false, &log_name);
 """, r"""    hbb_common::init_log(false, &log_name);
@@ -2335,39 +2420,398 @@ patch(CMPAGE, "被控端小窗：顶部换成自己的颜色", r"""            C
             Color(0xFF087A72),
 """)
 
-# --- 安装页
-patch(INSTALL, "安装页：自己的标题", r"""              Text(translate('Installation'),
-                  style: Theme.of(context).textTheme.headlineMedium),
-""", r"""              // ZyDesk: own heading with the logo.
-              Row(
-                children: [
-                  loadIcon(40),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Text(
-                      '${translate('Installation')} $appName',
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          fontSize: 24, fontWeight: FontWeight.w700),
-                    ),
-                  ),
-                ],
-              ),
+# --- 安装界面（版本 5：整个换成常见的安装界面样式）
+patch(MAIN, "安装界面：窗口小一些", r"""      getHiddenTitleBarWindowOptions(size: Size(800, 600), center: true);
+""", r"""      getHiddenTitleBarWindowOptions(size: Size(640, 560), center: true);
 """)
 
-patch(INSTALL, "安装页：许可协议链接指向本软件的许可证", r"""'https://rustdesk.com/privacy.html'""",
-      r"""'https://www.gnu.org/licenses/agpl-3.0.html'""", count=2)
+patch(INSTALL, "安装界面：不需要最大化按钮", r"""            body: DesktopTab(controller: tabController)),
+""", r"""            body: DesktopTab(controller: tabController, showMaximize: false)),
+""")
 
-patch(INSTALL, "安装页：说明框的颜色", r"""                    color: isDarkTheme
+patch(INSTALL, "安装界面：新增状态变量", r"""  final RxBool cancelEnabled = true.obs;
+""", r"""  final RxBool cancelEnabled = true.obs;
+  // ZyDesk: the setup window's own state.
+  static const _zyStoppedEvent = 'zy_install_stopped';
+  final RxBool zyAgreed = true.obs;
+  final RxBool zyCustom = false.obs;
+  final RxBool zyInstalling = false.obs;
+""")
+
+patch(INSTALL, "安装界面：安装没成功时回到这个界面", r"""    windowManager.addListener(this);
+    super.initState();
+""", r"""    windowManager.addListener(this);
+    super.initState();
+    // ZyDesk: when the Windows permission prompt is declined, or the installation
+    // fails, come back to this page instead of staying on "installing".
+    platformFFI.registerEventHandler(_zyStoppedEvent, _zyStoppedEvent,
+        (Map<String, dynamic> evt) async {
+      zyInstalling.value = false;
+      showProgress.value = false;
+      cancelEnabled.value = true;
+      btnEnabled.value = true;
+    }, replace: true);
+""")
+
+patch(INSTALL, "安装界面：关闭时不再接收通知", r"""    windowManager.removeListener(this);
+    super.dispose();
+""", r"""    platformFFI.unregisterEventHandler(_zyStoppedEvent, _zyStoppedEvent);
+    windowManager.removeListener(this);
+    super.dispose();
+""")
+
+patch(INSTALL, "安装界面：新的布局", r"""  @override
+  Widget build(BuildContext context) {
+    final double em = 13;
+    final isDarkTheme = MyTheme.currentThemeMode() == ThemeMode.dark;
+    return Scaffold(
+        backgroundColor: null,
+        body: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(translate('Installation'),
+                  style: Theme.of(context).textTheme.headlineMedium),
+              Table(
+                columnWidths: const {
+                  0: IntrinsicColumnWidth(),
+                  2: IntrinsicColumnWidth(),
+                },
+                defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+                children: [
+                  TableRow(
+                    children: [
+                      Text('${translate('Installation Path')}:')
+                          .marginOnly(right: 10),
+                      TextField(
+                        controller: controller,
+                        readOnly: true,
+                        decoration: InputDecoration(
+                          contentPadding: EdgeInsets.all(0.75 * em),
+                        ),
+                      ).workaroundFreezeLinuxMint().marginOnly(right: 10),
+                      Obx(
+                        () => OutlinedButton.icon(
+                          icon: Icon(Icons.folder_outlined, size: 16),
+                          onPressed:
+                              btnEnabled.value ? selectInstallPath : null,
+                          style: buttonStyle,
+                          label: Text(translate('Change Path')),
+                        ),
+                      ),
+                    ],
+                  ),
+                  TableRow(
+                    children: [
+                      const SizedBox.shrink(),
+                      ValueListenableBuilder<TextEditingValue>(
+                        valueListenable: controller,
+                        builder: (context, value, child) =>
+                            InstallDirectoryWarning(directoryPath: value.text),
+                      ).marginOnly(right: 10),
+                      const SizedBox.shrink(),
+                    ],
+                  ),
+                ],
+              ).marginSymmetric(vertical: 2 * em),
+              Option(startmenu, label: 'Create start menu shortcuts')
+                  .marginOnly(bottom: 7),
+              Option(desktopicon, label: 'Create desktop icon')
+                  .marginOnly(bottom: 7),
+              Option(printer, label: 'Install {$appName} Printer'),
+              Container(
+                  padding: EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: isDarkTheme
                         ? Color.fromARGB(135, 87, 87, 90)
                         : Colors.grey[100],
                     borderRadius: BorderRadius.circular(8),
                     border: Border.all(color: Colors.grey),
-""", r"""                    color: isDarkTheme
-                        ? const Color(0xFF16302D)
-                        : const Color(0xFFE6F3F1),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: MyTheme.accent.withOpacity(0.35)),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(Icons.info_outline_rounded, size: 32)
+                          .marginOnly(right: 16),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(translate('agreement_tip'))
+                              .marginOnly(bottom: em),
+                          InkWell(
+                            hoverColor: Colors.transparent,
+                            onTap: () => launchUrlString(
+                                'https://rustdesk.com/privacy.html'),
+                            child: Tooltip(
+                              message: 'https://rustdesk.com/privacy.html',
+                              child: Row(children: [
+                                Icon(Icons.launch_outlined, size: 16)
+                                    .marginOnly(right: 5),
+                                Text(
+                                  translate('End-user license agreement'),
+                                  style: const TextStyle(
+                                      decoration: TextDecoration.underline),
+                                )
+                              ]),
+                            ),
+                          ),
+                        ],
+                      )
+                    ],
+                  )).marginSymmetric(vertical: 2 * em),
+              Row(
+                children: [
+                  Expanded(
+                    // NOT use Offstage to wrap LinearProgressIndicator
+                    child: Obx(() => showProgress.value
+                        ? LinearProgressIndicator().marginOnly(right: 10)
+                        : Offstage()),
+                  ),
+                  Obx(
+                    () => OutlinedButton.icon(
+                      icon: Icon(Icons.close_rounded, size: 16),
+                      label: Text(translate('Cancel')),
+                      onPressed: cancelEnabled.value
+                          ? () => windowManager.close()
+                          : null,
+                      style: buttonStyle,
+                    ).marginOnly(right: 10),
+                  ),
+                  Obx(
+                    () => ElevatedButton.icon(
+                      icon: Icon(Icons.done_rounded, size: 16),
+                      label: Text(translate('Accept and Install')),
+                      onPressed: btnEnabled.value ? install : null,
+                      style: buttonStyle,
+                    ),
+                  ),
+                  Offstage(
+                    offstage: bind.installShowRunWithoutInstall(),
+                    child: Obx(
+                      () => OutlinedButton.icon(
+                        icon: Icon(Icons.screen_share_outlined, size: 16),
+                        label: Text(translate('Run without install')),
+                        onPressed: btnEnabled.value
+                            ? () => bind.installRunWithoutInstall()
+                            : null,
+                        style: buttonStyle,
+                      ).marginOnly(left: 10),
+                    ),
+                  ),
+                ],
+              )
+            ],
+          ).paddingSymmetric(horizontal: 4 * em, vertical: 3 * em),
+        ));
+  }
+
+""", r"""  @override
+  Widget build(BuildContext context) {
+    // ZyDesk: a setup window in the usual style: the logo, one main button, and
+    // the options folded away under "Custom installation".
+    final bool zyInstalled = bind.mainIsInstalled();
+    final bool zyLower = zyInstalled && bind.mainIsInstalledLowerVersion();
+    final String zyAction =
+        zyInstalled ? (zyLower ? 'Update now' : 'Reinstall') : 'Install now';
+    final String zyHint = zyInstalled
+        ? (zyLower
+            ? 'An earlier version is installed on this device and will be updated.'
+            : 'This version is already installed on this device.')
+        : 'Secure and smooth remote control';
+    final String zyBusy =
+        zyLower ? 'Updating, please wait...' : 'Installing, please wait...';
+    final Color? zyText = Theme.of(context).textTheme.titleLarge?.color;
+    final Color zyAccent = MyTheme.zyAccent(context);
+    final TextStyle zySmall =
+        TextStyle(fontSize: 13, color: zyText?.withOpacity(0.6));
+    const String zyLicenseUrl = 'https://www.gnu.org/licenses/agpl-3.0.html';
+    return Scaffold(
+        backgroundColor: null,
+        body: LayoutBuilder(
+          builder: (context, constraints) => SingleChildScrollView(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: constraints.maxHeight),
+              child: Center(
+                child: Container(
+                  constraints: const BoxConstraints(maxWidth: 460),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      loadIcon(64),
+                      const SizedBox(height: 12),
+                      Text(appName,
+                          style: const TextStyle(
+                              fontSize: 26, fontWeight: FontWeight.w700)),
+                      const SizedBox(height: 2),
+                      Text('${translate('Version')} $kZyVersion',
+                          style: zySmall),
+                      const SizedBox(height: 8),
+                      Text(
+                        translate(zyHint),
+                        textAlign: TextAlign.center,
+                        style: zySmall,
+                      ),
+                      const SizedBox(height: 20),
+                      // The main button; while installing, a progress bar in its place.
+                      Obx(() => zyInstalling.value
+                          ? SizedBox(
+                              width: 280,
+                              height: 46,
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  const LinearProgressIndicator(),
+                                  const SizedBox(height: 10),
+                                  Text(translate(zyBusy), style: zySmall),
+                                ],
+                              ),
+                            )
+                          : SizedBox(
+                              width: 280,
+                              height: 46,
+                              child: ElevatedButton(
+                                onPressed: (btnEnabled.value && zyAgreed.value)
+                                    ? install
+                                    : null,
+                                child: Text(
+                                  translate(zyAction),
+                                  style: const TextStyle(fontSize: 16),
+                                ),
+                              ),
+                            )),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        alignment: WrapAlignment.center,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Obx(() => Checkbox(
+                                visualDensity: const VisualDensity(
+                                    horizontal: -4, vertical: -4),
+                                value: zyAgreed.value,
+                                onChanged: (v) => btnEnabled.value
+                                    ? zyAgreed.value = !zyAgreed.value
+                                    : null,
+                              )),
+                          const SizedBox(width: 6),
+                          Text(translate('I have read and agree to the'),
+                              style: zySmall),
+                          InkWell(
+                            hoverColor: Colors.transparent,
+                            onTap: () => launchUrlString(zyLicenseUrl),
+                            child: Tooltip(
+                              message: zyLicenseUrl,
+                              child: Text(
+                                translate('Software License Agreement'),
+                                style:
+                                    TextStyle(fontSize: 13, color: zyAccent),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Obx(() => TextButton.icon(
+                                onPressed: btnEnabled.value
+                                    ? () => zyCustom.value = !zyCustom.value
+                                    : null,
+                                icon: Icon(
+                                    zyCustom.value
+                                        ? Icons.expand_less
+                                        : Icons.expand_more,
+                                    size: 18),
+                                label: Text(translate('Custom installation')),
+                              )),
+                          const Spacer(),
+                          Offstage(
+                            offstage: bind.installShowRunWithoutInstall(),
+                            child: Obx(() => TextButton(
+                                  onPressed: btnEnabled.value
+                                      ? () => bind.installRunWithoutInstall()
+                                      : null,
+                                  child:
+                                      Text(translate('Run without install')),
+                                )),
+                          ),
+                        ],
+                      ),
+                      // Folded away by default: where to install, and the shortcuts.
+                      Obx(() => zyCustom.value
+                          ? Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const SizedBox(height: 6),
+                                Text(translate('Installation Path'),
+                                    style: zySmall),
+                                const SizedBox(height: 6),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: TextField(
+                                        controller: controller,
+                                        readOnly: true,
+                                        decoration: const InputDecoration(
+                                          contentPadding: EdgeInsets.all(10),
+                                        ),
+                                      ).workaroundFreezeLinuxMint(),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    OutlinedButton(
+                                      onPressed: btnEnabled.value
+                                          ? selectInstallPath
+                                          : null,
+                                      child: Text(translate('Change Path')),
+                                    ),
+                                  ],
+                                ),
+                                ValueListenableBuilder<TextEditingValue>(
+                                  valueListenable: controller,
+                                  builder: (context, value, child) =>
+                                      InstallDirectoryWarning(
+                                          directoryPath: value.text),
+                                ),
+                                const SizedBox(height: 8),
+                                Option(startmenu,
+                                    label: 'Create start menu shortcuts'),
+                                const SizedBox(height: 6),
+                                Option(desktopicon,
+                                    label: 'Create desktop icon'),
+                                const SizedBox(height: 6),
+                                Option(printer,
+                                    label: 'Install {$appName} Printer'),
+                              ],
+                            )
+                          : const SizedBox.shrink()),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ));
+  }
+
+""")
+
+patch(INSTALL, "安装界面：开始安装时显示进度", r"""      showProgress.value = true;
+      String args = '';
+""", r"""      showProgress.value = true;
+      zyInstalling.value = true;
+      String args = '';
+""")
+
+# 任务栏和 Alt+Tab 里显示的窗口名字。官方是“软件名 - Install”，改成“软件名 安装程序”。
+# 四个汉字写成 \u 编码，这样这个文件仍然是纯英文字符，不受编译机器的语言设置影响。
+patch(RUNNER, "安装界面：窗口名字用中文", r"""    window_title = app_name + L" - Install";
+""", r"""    window_title = app_name + L" \u5b89\u88c5\u7a0b\u5e8f";
+""")
+
+# --- 设备列表为空时的图标（官方是一个哭脸）
+patch(PEERSVIEW, "空列表：换成中性的图标", r"""                  Icons.sentiment_very_dissatisfied_rounded,
+""", r"""                  Icons.devices_other,
 """)
 
 # --- 升级时的下载进度条
@@ -2388,64 +2832,218 @@ CN_NEW = [
     ("Remote Control", "远程控制"),
     ("Device List", "设备列表"),
     ("Membership", "会员中心"),
-    ("This computer", "这台电脑"),
+    ("This computer", "本设备"),
     ("Device code", "设备代码"),
-    ("Can be controlled", "可以被远程"),
+    ("Online", "在线"),
+    ("Offline", "离线"),
+    ("Getting ready", "连接中"),
     ("Paused", "已暂停"),
-    ("Not ready", "未就绪"),
-    ("Permanent password", "固定密码"),
+    ("Permanent password", "安全密码"),
     ("Set", "设置"),
     ("Show", "显示"),
     ("Hide", "隐藏"),
     ("Copy", "复制"),
-    ("Allow others to control this computer", "允许别人远程这台电脑"),
-    ("Control another computer", "远程另一台电脑"),
-    ("Control desktop", "控制桌面"),
-    ("Start remote control", "开始远程"),
+    ("Allow others to control this computer", "允许远程本设备"),
+    ("Control another computer", "远程控制设备"),
+    ("Control desktop", "远程控制"),
     ("Open-source licenses", "开源许可"),
     ("is based on the open-source software", "基于开源软件"),
     ("with modifications.", "修改而成。"),
-    ("This software is released under the GNU AGPL-3.0 license, with no warranty. You may redistribute it under the terms of that license.",
-     "本软件按 GNU AGPL-3.0 许可证发布，不提供任何担保。你可以按该许可证的条款再分发本软件。"),
+    ("This software is released under the GNU AGPL-3.0 license, with no warranty. You may redistribute it under the terms of that license.", "本软件按 GNU AGPL-3.0 许可证发布，不提供任何担保。您可以按该许可证的条款再分发本软件。"),
     ("Source code", "源代码"),
     ("License text", "许可证全文"),
-    ("Membership and the high-speed channel are under development.",
-     "会员和高速通道正在开发中。"),
+    ("Membership and the high-speed channel are under development.", "会员服务即将上线，敬请期待。"),
     ("New version available", "发现新版本"),
-    ("Finish the update", "把升级做完"),
-    ("Some program files were not replaced by the last update. Update again to finish it.", "上次升级时有些程序文件没有换成功。再升级一次就能补齐。"),
+    ("Repair installation", "修复安装"),
+    ("The last update did not finish and some program files are still the old version. Update again to repair.", "检测到上次更新未完成，部分程序文件仍为旧版本。请点击“立即更新”完成修复。"),
     ("Current version", "当前版本"),
-    ("New version", "新版本"),
-    ("Later", "以后再说"),
-    ("Update now", "立即升级"),
-    # 升级装完后右下角弹出的那条系统通知
-    ("Updated successfully!", "升级成功！"),
-    ("Update failed!", "升级失败！"),
-    # 版本 4：右下角菜单、安装提示
+    ("New version", "最新版本"),
+    ("Later", "暂不更新"),
+    ("Update now", "立即更新"),
+    ("Updated successfully!", "更新成功"),
+    ("Update failed!", "更新失败，请稍后重试"),
     ("Open main window", "打开主界面"),
-    ("Install on this computer", "安装到这台电脑"),
-    ("Upgrade the installed version", "升级已安装的版本"),
     ("Install now", "立即安装"),
-    ("Upgrade now", "立即升级"),
-    ("Install it to keep it running in the background with an icon next to the clock, to start with Windows and to update itself. Opened like this, it stops completely when the window is closed.",
-     "安装之后，右下角会有图标，关掉窗口也会留在后台，还能开机自启、自动升级。像现在这样直接打开的，关掉窗口就全部退出了。"),
-    ("An older version is installed on this computer. Upgrade it to use this version from now on.",
-     "这台电脑上装的是旧版本。升级之后，以后打开的就是这个新版本。"),
+    ("Reinstall", "重新安装"),
+    ("Secure and smooth remote control", "安全、流畅的远程控制软件"),
+    ("An earlier version is installed on this device and will be updated.", "检测到本设备已安装旧版本，将更新为当前版本"),
+    ("This version is already installed on this device.", "本设备已安装当前版本"),
+    ("Installing, please wait...", "正在安装，请稍候..."),
+    ("Updating, please wait...", "正在更新，请稍候..."),
+    ("I have read and agree to the", "我已阅读并同意"),
+    ("Software License Agreement", "《软件许可协议》"),
+    ("Custom installation", "自定义安装"),
+    ("Installation failed, please try again.", "安装未能完成，请重试。"),
 ]
 
-# 已有的中文说法，换成和新界面一致的叫法：（英文原文，原来的中文，新的中文）
+# 官方已有的中文说法，换成行业里通用的叫法：（英文原文，官方的中文，新的中文）
 CN_CHANGE = [
+    ("connecting_status", "正在接入 RustDesk 网络...", "正在连接服务器..."),
+    ("not_ready_status", "未就绪，请检查网络连接", "未连接到服务器，请检查网络连接"),
+    ("Service is not running", "服务未运行", "远程服务已暂停，本设备暂不可被远程控制"),
+    ("Start service", "启动服务", "立即恢复"),
+    ("Service is running", "服务正在运行", "正在后台运行"),
+    ("install_tip", "你正在运行未安装版本，由于 UAC 限制，作为被控端，会在某些情况下无法控制鼠标键盘，或者录制屏幕，请点击下面的按钮将 RustDesk 安装到系统，从而规避上述问题。", "当前为免安装运行：关闭窗口即退出；受系统权限（UAC）限制，被控时可能无法操作部分窗口。建议安装后使用。"),
+    ("install_daemon_tip", "为了开机启动，请安装系统服务。", "后台服务未安装，开机后将无法被远程控制，请点击下方按钮安装。"),
+    ("Your installation is lower version.", "你安装的版本比当前运行的低。", "本设备已安装的版本较旧，建议更新。"),
+    ("Click to upgrade", "点击这里升级", "立即更新"),
+    ("Enter Remote ID", "输入对方 ID", "请输入远程设备代码"),
+    ("Transfer file", "传输文件", "文件传输"),
+    ("Terminal", "终端", "远程终端"),
+    ("Terminal (Run as administrator)", "终端（以管理员身份运行）", "远程终端（以管理员身份运行）"),
+    ("Recent sessions", "最近访问过", "最近连接"),
+    ("Discovered", "已发现", "局域网设备"),
+    ("Address book", "地址簿", "我的设备"),
+    ("My address book", "我的地址簿", "我的设备"),
+    ("Add to address book", "添加到地址簿", "添加到我的设备"),
+    ("pull_ab_failed_tip", "获取地址簿失败", "获取设备列表失败"),
+    ("push_ab_failed_tip", "上传地址簿失败", "同步设备列表失败"),
+    ("synced_peer_readded_tip", "最近会话中存在的设备将会被重新同步到地址簿。", "最近连接中的设备会重新同步到我的设备。"),
+    ("Sync with recent sessions", "同步最近会话", "同步最近连接"),
+    ("empty_recent_tip", "无最近会话，是时候开始新会话了！", "暂无最近连接的设备"),
+    ("empty_favorite_tip", "还没有收藏的被控端？找一个人连接并将其添加到收藏吧！", "暂无收藏的设备，可在设备菜单中选择“加入收藏”"),
+    ("empty_lan_tip", "情况不妙，似乎未发现任何被控端！", "未发现局域网内的设备"),
+    ("empty_address_book_tip", "似乎目前地址簿内无被控端", "暂无设备"),
+    ("Empty", "空空如也", "暂无设备"),
+    ("Add to Favorites", "加入到收藏", "加入收藏"),
+    ("Remove from Favorites", "从收藏中删除", "取消收藏"),
+    ("Always connect via relay", "强制走中继连接", "始终使用中继连接"),
+    ("Search ID", "查找 ID", "搜索设备"),
+    ("Add ID", "增加 ID", "添加设备"),
+    ("Remote ID", "远程 ID", "设备代码"),
+    ("ID", "ID", "设备代码"),
+    ("Change ID", "更改 ID", "更改设备代码"),
+    ("Your new ID", "你的新 ID", "新的设备代码"),
+    ("Invalid ID", "无效 ID", "设备代码无效"),
+    ("id_change_tip", "只可以使用字母 a-z, A-Z, 0-9, - (dash), _ (下划线)。首字母必须是 a-z, A-Z。长度在 6 与 16 之间。", "仅支持字母 a-z、A-Z、数字 0-9、短横线 - 和下划线 _，须以字母开头，长度为 6 至 16 位。"),
     ("One-time Password", "一次性密码", "临时密码"),
-    ("Use one-time password", "使用一次性密码", "使用临时密码"),
+    ("Use one-time password", "使用一次性密码", "仅使用临时密码"),
     ("One-time password length", "一次性密码长度", "临时密码长度"),
     ("Set one-time password length", "设置一次性密码长度", "设置临时密码长度"),
-    ("Numeric one-time password", "一次性密码为数字", "临时密码为数字"),
-    ("Enter Remote ID", "输入对方 ID", "输入对方的设备代码"),
-    ("Recent sessions", "最近访问过", "最近连过"),
-    ("Service is not running", "服务未运行", "已暂停，别人暂时不能远程这台电脑"),
-    ("Start service", "启动服务", "恢复"),
-    # 版本 4：鼠标停在右下角图标上时显示的那句话
-    ("Service is running", "服务正在运行", "正在后台运行"),
+    ("Numeric one-time password", "一次性密码为数字", "临时密码仅使用数字"),
+    ("Refresh Password", "刷新密码", "刷新临时密码"),
+    ("Use permanent password", "使用固定密码", "仅使用安全密码"),
+    ("Use both passwords", "同时使用两种密码", "临时密码和安全密码均可使用"),
+    ("Set permanent password", "设置固定密码", "设置安全密码"),
+    ("Set Password", "设置密码", "设置安全密码"),
+    ("password-hidden-tip", "永久密码已设置（已隐藏）", "已设置安全密码（已隐藏）"),
+    ("remote_restarting_tip", "远程设备正在重启, 请关闭当前提示框, 并在一段时间后使用永久密码重新连接", "远程设备正在重启，请关闭此提示，稍后使用安全密码重新连接。"),
+    ("hide_cm_tip", "在只允许密码连接并且只用固定密码的情况下才允许隐藏", "仅在“仅通过密码验证”且“仅使用安全密码”时才可隐藏"),
+    ("Accept sessions via password", "只允许密码访问", "仅通过密码验证"),
+    ("Accept sessions via click", "只允许点击访问", "仅通过手动同意"),
+    ("Accept sessions via both", "允许密码或点击访问", "密码验证或手动同意均可"),
+    ("The confirmation is not identical.", "两次输入不匹配", "两次输入的密码不一致"),
+    ("Password Required", "需要密码", "密码验证"),
+    ("verify_rustdesk_password_tip", "验证 RustDesk 密码", "请输入远程设备的临时密码或安全密码"),
+    ("Enter your password", "输入密码", "请输入密码"),
+    ("Logging in...", "正在登录...", "正在验证..."),
+    ("Do you want to enter again?", "是否要再次输入？", "是否重新输入？"),
+    ("Connection Error", "连接错误", "连接失败"),
+    ("Reset by the peer", "连接被对方关闭", "连接已被对方断开"),
+    ("Connection in progress. Please wait.", "正在进行连接，请稍候。", "正在连接，请稍候..."),
+    ("Please try 1 minute later", "一分钟后再试", "请 1 分钟后再试"),
+    ("Login Error", "登录错误", "验证失败"),
+    ("Connected, waiting for image...", "已连接，等待画面传输...", "已连接，正在加载画面..."),
+    ("ID does not exist", "ID 不存在", "设备代码不存在，请核对后重试"),
+    ("Failed to connect to rendezvous server", "连接注册服务器失败", "无法连接服务器，请检查网络"),
+    ("Remote desktop is offline", "远程电脑处于离线状态", "远程设备不在线"),
+    ("Key mismatch", "Key 不匹配", "密钥不匹配"),
+    ("Failed to connect via rendezvous server", "无法通过注册服务器建立连接", "无法通过服务器建立连接"),
+    ("Failed to make direct connection to remote desktop", "无法直接连接到远程桌面", "无法与远程设备建立直连"),
+    ("Closed manually by the peer", "被对方手动关闭", "对方已结束本次远程"),
+    ("Please wait for the remote side to accept your session request...", "请等待对方接受你的连接...", "正在等待对方同意..."),
+    ("Connection failed due to inactivity", "由于长时间无操作, 连接被自动断开", "长时间无操作，连接已自动断开"),
+    ("Are you sure to close the connection?", "是否确认关闭连接？", "确定要断开连接吗？"),
+    ("Your ID is blocked by the peer", "你的 ID 已被对方阻止", "您的设备代码已被对方屏蔽"),
+    ("Your ip is blocked by the peer", "你的 IP 已被对方阻止", "您的 IP 已被对方屏蔽"),
+    ("Too frequent", "修改太频繁，请稍后再试", "操作过于频繁，请稍后再试"),
+    ("Retry", "再试", "重试"),
+    ("OK", "确认", "确定"),
+    ("Privacy mode", "隐私模式", "隐私屏"),
+    ("Enter privacy mode", "进入隐私模式", "开启隐私屏"),
+    ("Exit privacy mode", "退出隐私模式", "关闭隐私屏"),
+    ("Enable privacy mode", "允许隐私模式", "允许开启隐私屏"),
+    ("Someone turns on privacy mode, exit", "其他用户使用隐私模式，退出", "其他用户已开启隐私屏，本次连接已退出"),
+    ("no_need_privacy_mode_no_physical_displays_tip", "没有物理显示器，没必要使用隐私模式。", "远程设备没有物理显示器，无需开启隐私屏。"),
+    ("Peer denied", "被控端拒绝", "对方已拒绝"),
+    ("Peer exit", "被控端退出", "对方已退出"),
+    ("Failed to turn off", "退出失败", "关闭失败"),
+    ("Turned off", "退出", "已关闭"),
+    ("Block user input", "阻止用户输入", "禁用对方键鼠"),
+    ("Unblock user input", "取消阻止用户输入", "恢复对方键鼠"),
+    ("Enable blocking user input", "允许阻止用户输入", "允许禁用本机键鼠"),
+    ("Good image quality", "画质最优化", "画质优先"),
+    ("Balanced", "平衡", "均衡"),
+    ("Optimize reaction time", "速度最优化", "流畅优先"),
+    ("Custom Image Quality", "设置画面质量", "自定义画质"),
+    ("Show quality monitor", "显示质量监测", "显示连接质量"),
+    ("Lock after session end", "会话结束后锁定远程电脑", "远程结束后锁定对方设备"),
+    ("Insert Ctrl + Alt + Del", "插入 Ctrl + Alt + Del", "发送 Ctrl + Alt + Del"),
+    ("Select Monitor", "选择监视器", "选择显示器"),
+    ("Adjust Window", "调节窗口", "调整窗口"),
+    ("Chat", "聊天消息", "聊天"),
+    ("Write a message", "输入聊天消息", "请输入消息"),
+    ("elevated_foreground_window_tip", "远端桌面的当前窗口需要更高的权限才能操作, 暂时无法使用鼠标键盘, 可以请求对方最小化当前窗口, 或者在连接管理窗口点击提升。为避免这个问题，建议在远端设备上安装本软件。", "远程设备当前窗口需要更高权限，暂时无法操作键盘和鼠标。可请对方将该窗口最小化，或在连接管理窗口中点击“提权”。建议在远程设备上安装本软件，以避免此问题。"),
+    ("request_elevation_tip", "如果对面有人, 也可以请求提升权限。", "如果对方设备旁有人，也可以请求对方提升权限。"),
+    ("Choose this if the remote account is administrator", "当对面电脑是管理员账号时选择该选项", "对方设备当前登录的是管理员账号时选择此项"),
+    ("Supported only in the installed version.", "仅在以安装版本受支持。", "仅安装版支持此功能。"),
+    ("Request access to your device", "请求访问你的设备", "请求远程控制本设备"),
+    ("Disconnected", "会话已结束", "已断开"),
+    ("Receive", "接受", "接收"),
+    ("Service", "服务", "远程服务"),
+    ("Start", "启动", "恢复"),
+    ("Stop", "停止", "暂停"),
+    ("Dark", "黑暗", "深色"),
+    ("Light", "明亮", "浅色"),
+    ("Dark Theme", "暗黑主题", "深色主题"),
+    ("Light Theme", "明亮主题", "浅色主题"),
+    ("Account", "账户", "账号"),
+    ("Logout", "登出", "退出登录"),
+    ("Confirm before closing multiple tabs", "关闭多个标签页时向您确认", "关闭多个标签页前先确认"),
+    ("Open connection in new tab", "在选项卡中打开新连接", "在新标签页中打开连接"),
+    ("Check for software update on startup", "启动时检查软件更新", "启动时自动检查更新"),
+    ("Remove wallpaper during incoming sessions", "接受会话时移除桌面壁纸", "被控时隐藏桌面壁纸"),
+    ("Automatically record incoming sessions", "自动录制传入会话", "被控时自动录屏"),
+    ("Automatically record outgoing sessions", "自动录制传出会话", "主控时自动录屏"),
+    ("keep-awake-during-outgoing-sessions-label", "传出会话期间保持屏幕常亮", "主控期间保持屏幕常亮"),
+    ("keep-awake-during-incoming-sessions-label", "传入会话期间保持屏幕常亮", "被控期间保持屏幕常亮"),
+    ("Deny LAN discovery", "拒绝局域网发现", "禁止被局域网发现"),
+    ("auto_disconnect_option_tip", "自动关闭不活跃的会话", "长时间无操作时自动断开连接"),
+    ("Enable remote printer", "启用远程打印机", "允许远程打印"),
+    ("Enable terminal", "启用终端", "允许使用远程终端"),
+    ("ID whitelisting", "ID 白名单", "设备代码白名单"),
+    ("Use ID whitelisting", "只允许白名单上的 ID 访问", "只允许白名单上的设备代码访问"),
+    ("id_whitelist_tip", "只有白名单里的 ID 才能访问本机", "只有白名单里的设备代码才能访问本机"),
+    ("share_warning_tip", "上述的字段為共享且对其他人可见。", "以上字段为共享内容，对其他人可见。"),
+    ("Personal", "个人的", "个人"),
+    ("Username missed", "用户名没有填写", "请输入用户名"),
+    ("Password missed", "密码没有填写", "请输入密码"),
+    ("Wrong credentials", "提供的登录信息错误", "用户名或密码错误"),
+    ("The verification code is incorrect or has expired", "验证码错误或已超时", "验证码错误或已过期"),
+    ("Installation Path", "安装路径", "安装位置"),
+    ("Create start menu shortcuts", "创建启动菜单快捷方式", "创建开始菜单快捷方式"),
+    ("Create desktop icon", "创建桌面图标", "创建桌面快捷方式"),
+    ("Change Path", "更改路径", "更改"),
+    ("Run without install", "不安装直接运行", "免安装运行"),
+    ("Preparing for installation ...", "准备安装...", "正在准备更新..."),
+    ("No transfers in progress", "无进行中的传输", "暂无传输任务"),
+    ("Do this for all conflicts", "应用于其它冲突", "对所有冲突执行此操作"),
+    ("This is irreversible!", "此操作不可逆！", "此操作无法撤销！"),
+]
+
+# 官方的中文里带引号、花括号或换行符号的词条，上面那种写法表达不了，这里整行替换：
+# （官方的整行，新的整行）。左右两边都是源码里的原样写法
+CN_RAW = [
+    (r'''        ("Downloading {}", "正在下载 {}"),''',
+     r'''        ("Downloading {}", "正在下载 {} 更新"),'''),
+    (r'''        ("{}-to-update-tip", "即将关闭 {} ，并安装新版本。"),''',
+     r'''        ("{}-to-update-tip", "下载完成，即将关闭 {} 并安装新版本。"),'''),
+    (r'''        ("download-new-version-failed-tip", "下载失败，您可以重试或者点击\"下载\"按钮，从发布网址下载，并手动升级。"),''',
+     r'''        ("download-new-version-failed-tip", "下载失败。您可以重试，或点击“下载”前往下载页，手动下载安装。"),'''),
+    (r'''        ("update-failed-check-msi-tip", "安装方式检测失败。请点击\"下载\"按钮，从发布网址下载，并手动升级。"),''',
+     r'''        ("update-failed-check-msi-tip", "无法确认安装方式。请点击“下载”前往下载页，手动下载安装。"),'''),
+    (r'''        ("relay_hint_tip", "可能无法直连，可以尝试中继连接。\n另外，如果想直接使用中继连接，可以在 ID 后面添加/r，如果最近访问里存在该卡片，也可以在卡片选项里选择强制走中继连接。"),''',
+     r'''        ("relay_hint_tip", "可能无法直连，可以尝试中继连接。\n如需始终使用中继连接，可在设备代码后面加上 /r；该设备已在“最近连接”里时，也可在它的菜单中选择“始终使用中继连接”。"),'''),
 ]
 
 CN_ANCHOR = "    ].iter().cloned().collect();\n"
@@ -2523,6 +3121,10 @@ def main():
     if not os.path.isfile(os.path.join(ROOT, CN)):
         fail(f"{CN}: 找不到这个文件")
     text, crlf = read(CN)
+    for old_line, new_line in CN_RAW:
+        if text.count(old_line + "\n") != 1:
+            fail(f"{CN}: 找不到原来的中文说法：{old_line.strip()}（官方翻译有变化，脚本需要更新）")
+        text = text.replace(old_line + "\n", new_line + "\n")
     for en, old_zh, new_zh in CN_CHANGE:
         check_words(en, old_zh, new_zh)
         old_line = f'        ("{en}", "{old_zh}"),\n'
@@ -2540,7 +3142,7 @@ def main():
         seen.add(en)
         lines.append(f'        ("{en}", "{zh}"),\n')
     files[CN] = (text.replace(CN_ANCHOR, "".join(lines) + CN_ANCHOR), crlf)
-    print(f"{CN}: 改了 {len(CN_CHANGE)} 条中文说法，加入 {len(CN_NEW)} 条新翻译")
+    print(f"{CN}: 改了 {len(CN_CHANGE) + len(CN_RAW)} 条中文说法，加入 {len(CN_NEW)} 条新翻译")
 
     leftover = [k for k in values if any(k in t for t, _ in files.values())]
     if leftover:
@@ -2554,7 +3156,7 @@ def main():
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as f:
-            f.write(f"- 改动脚本版本：{UI_VERSION}（改了 {len(PATCHES)} 处代码、{len(CN_CHANGE) + len(CN_NEW)} 条中文文字）\n")
+            f.write(f"- 改动脚本版本：{UI_VERSION}（改了 {len(PATCHES)} 处代码、{len(CN_CHANGE) + len(CN_RAW) + len(CN_NEW)} 条中文文字）\n")
             f.write(f"- 软件版本号：`{version}`\n")
             f.write("- 自动升级：" + ("已启用（只认你的签名钥匙）\n" if update_enabled else "未启用（仓库里还没有配置签名钥匙 ZYDESK_UPDATE_KEY）\n"))
 

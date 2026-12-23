@@ -2,12 +2,14 @@
 #
 # 放在仓库的 .github/workflows/ 目录里。用法：
 #   仓库页面 -> Actions -> 左侧选“编译我的 Windows 版” -> Run workflow -> 填名字 -> Run
-#   跑完后在这次运行页面最下面的 Artifacts 里下载编译好的 exe。
+#   跑完后在这次运行页面最下面的 Artifacts 里下载：
+#     软件名字.exe（例如 ZyDesk.exe）   安装包。下载下来就是这一个文件，不用解压
+#     server-update-版本号              发布在线更新时传到服务器上的那一包（配置了签名钥匙才有）
 #
 # 这个文件只是把官方 flutter-build.yml 里“Windows x64”那一段单独拿出来，
 # 去掉了签名、MSI 和其他平台，并在编译前加了“应用自定义设置”“改代码”“换图标”几步。
 #
-# 脚本版本 5（2026-12-22）。填了软件名字时，除了改名、内置服务器、换图标，还会：
+# 脚本版本 6（2026-12-23）。填了软件名字时，除了改名、内置服务器、换图标，还会：
 #   - 把默认显示方式改成“适应窗口”
 #   - 运行同一个目录里的 zydesk_ui.py，把软件改成自己的样子
 #     （新的主界面、设备改名、青绿色主色、“关于”页的“开源许可”入口、开关不再重开窗口）
@@ -16,9 +18,12 @@
 #   - （版本 5）给每次编译一个自己的版本号（1.0.x，自动加一），显示在“关于”页和文件名里
 #   - （版本 5）自动升级：仓库里配置了签名钥匙（Settings -> Secrets and variables -> Actions
 #     里名叫 ZYDESK_UPDATE_KEY 的 secret）时，软件会去内置服务器的 21120 端口检查新版本，
-#     编译结果里除了 exe 还会多出三个“升级文件”，连同 exe 一起发布到服务器上，
-#     已经装好的软件就会提示升级。没有配置钥匙时，编出来的软件不带自动升级。
-#     这次带不带自动升级，运行开始后一分钟左右就会写在运行页面下方的“开始前的检查”里。
+#     编译结果里会多出一包“升级文件”（见下面版本 6 那一条），发布到服务器上，
+#     已经装好的软件就会提示更新。没有配置钥匙时，编出来的软件不带自动升级。
+#     这次带不带自动升级，“检查界面代码”那一步一开始就会写在运行页面下方的“开始前的检查”里。
+#   - （版本 6）成品分成两份，不再混在一个压缩包里：
+#     安装包固定叫“软件名字.exe”，不带版本号，下载下来直接就是它；
+#     带版本号的同一个 exe 和三个升级文件另外打成一包（server-update-版本号），只在发布在线更新时用。
 # 不填软件名字时，以上都不做，编出来的就是官方原版。
 # 需要两个文件都在 .github/workflows/ 目录里：my-windows-build.yml 和 zydesk_ui.py。
 # 依据的官方版本：rustdesk/rustdesk 提交 0d0ed8b3ebaffb79f996c24dd583f84fc1c8ce37（1.5.5）。
@@ -99,7 +104,7 @@ jobs:
           name = (inputs.get("app_name") or "").strip()
           run = "1" if name and name.lower() != "rustdesk" else "0"
 
-          # 开始后一分钟内就把“这次带不带自动升级”写在运行页面下方，不用等编完才知道
+          # 这一步一开始就把“这次带不带自动升级”写在运行页面下方，不用等编完才知道
           if run == "1":
               has_key = (os.environ.get("HAS_UPDATE_KEY") or "").strip().lower() == "true"
               has_server = bool((inputs.get("server") or "").strip())
@@ -381,6 +386,8 @@ jobs:
               "ARTIFACT_NAME": f"{base}-windows-x64",
               "CUSTOM_BRAND": "1" if name else "0",
               "ZY_VERSION": my_version,
+              # 发布在线更新用的那一包的名字
+              "UPDATE_PKG": f"server-update-{my_version}",
           }
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
               for k, v in values.items():
@@ -389,14 +396,17 @@ jobs:
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write("## 这次编译的设置\n\n")
-              f.write("- 编译脚本版本：5\n")
+              f.write("- 编译脚本版本：6\n")
               f.write(f"- 软件名字：`{base}`" + ("" if name else "（没有改名）") + "\n")
               f.write("- 内置服务器：已内置（地址不在这里显示）\n" if server else "- 内置服务器：没有内置（使用官方公共服务器）\n")
               if name:
                   f.write("- 默认显示方式：适应窗口\n")
                   f.write(f"- “关于 -> 开源许可”里的源代码地址：{source_url}\n")
               f.write(f"- 官方内核版本：`{version}`\n")
-              f.write(f"- 成品文件名：`{values['OUT_NAME']}`\n")
+              if name:
+                  f.write(f"- 安装包的文件名：`{values['APP_EXE']}`\n")
+              else:
+                  f.write(f"- 成品文件名：`{values['OUT_NAME']}`\n")
 
       # 自动升级用的签名钥匙：这里只算出它的“公开部分”，写进软件里（软件靠它认出真的升级包）。
       # 钥匙本身只在这一步和最后签名那一步用到，不会出现在日志和成品里。
@@ -696,7 +706,7 @@ jobs:
           ls -l ./output
           sha256sum ./output/*.exe
 
-      # 生成三个“升级文件”，和 exe 放在一起：
+      # 生成三个“升级文件”（下一步会把它们和带版本号的 exe 放进同一包）：
       #   rustdesk-update.json      这个版本的说明：版本号、安装包的下载地址、大小、指纹（SHA-256）
       #   rustdesk-update.json.sig  用签名钥匙对上面这份说明签的名
       #   latest.json               一句话：“最新版本是哪个”
@@ -815,9 +825,85 @@ jobs:
           (out / "rustdesk-update.json.sig").write_bytes((json.dumps(sig_doc, indent=2) + "\n").encode("ascii"))
           (out / "latest.json").write_bytes((json.dumps(latest) + "\n").encode("ascii"))
           print(f"升级文件已生成：版本 {version}，安装包 {len(data)} 字节")
-          summary.write(f"- 升级文件：已生成（版本 `{version}`，和 exe 一起在下载的压缩包里）\n")
+          summary.write(f"- 升级文件：已生成（版本 `{version}`）\n")
 
+      # 把成品分成两份（只在填了软件名字时）：
+      #   output/installer/软件名字.exe   安装包：名字固定，不带版本号。发给别人、自己安装都用它
+      #   output/server/                  发布在线更新用的一包：带版本号的同一个 exe + 三个升级文件
+      # 两个 exe 是同一个文件的两份拷贝，所以升级文件里记的大小和指纹对两份都成立。
+      - name: Arrange the downloads
+        if: ${{ env.CUSTOM_BRAND == '1' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ./output/installer
+          cp "./output/$OUT_NAME" "./output/installer/$APP_EXE"
+          if [ -f ./output/rustdesk-update.json ]; then
+            mkdir -p ./output/server
+            mv "./output/$OUT_NAME" ./output/rustdesk-update.json ./output/rustdesk-update.json.sig ./output/latest.json ./output/server/
+            a=$(sha256sum "./output/installer/$APP_EXE" | cut -d' ' -f1)
+            b=$(sha256sum "./output/server/$OUT_NAME" | cut -d' ' -f1)
+            if [ "$a" != "$b" ]; then
+              echo "::error::安装包和升级包里的 exe 不一致"
+              exit 1
+            fi
+            echo "HAS_UPDATE_PKG=1" >> "$GITHUB_ENV"
+          else
+            rm -f "./output/$OUT_NAME"
+            echo "HAS_UPDATE_PKG=0" >> "$GITHUB_ENV"
+          fi
+          for f in ./output/*; do
+            if [ -f "$f" ]; then
+              echo "::error::output 目录里还有没归类的文件：$f"
+              exit 1
+            fi
+          done
+          ls -lR ./output
+          sha256sum "./output/installer/$APP_EXE"
+          {
+            echo "## 下载哪一个"
+            echo
+            echo "- **$APP_EXE**：安装包。发给别人、自己安装都用它。下载下来就是这一个文件，不用解压。"
+            if [ -d ./output/server ]; then
+              echo "- **$UPDATE_PKG**：发布在线更新用的。原样传到你的服务器上，再运行 \`sudo zydesk-publish\`；不用解压，也不用发给别人。"
+            else
+              echo "- 这次没有发布在线更新用的那一包（没有配置签名钥匙，或者没有填服务器地址）。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 安装包：不打成压缩包，下载下来直接就是“软件名字.exe”
+      - name: Upload installer
+        id: upload_installer
+        if: ${{ env.CUSTOM_BRAND == '1' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.APP_EXE }}
+          path: ./output/installer/${{ env.APP_EXE }}
+          archive: false
+          if-no-files-found: error
+
+      # 万一上面那种“不压缩”的上传没成功，就退回去打成压缩包（解压出来仍然只有一个“软件名字.exe”）
+      - name: Upload installer (zipped, only if the plain upload failed)
+        if: ${{ env.CUSTOM_BRAND == '1' && steps.upload_installer.outcome == 'failure' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ./output/installer/*
+          if-no-files-found: error
+
+      # 发布在线更新用的那一包（压缩包里是：带版本号的 exe + 三个升级文件）
+      - name: Upload update package
+        if: ${{ env.CUSTOM_BRAND == '1' && env.HAS_UPDATE_PKG == '1' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.UPDATE_PKG }}
+          path: ./output/server/*
+          if-no-files-found: error
+
+      # 没填软件名字（官方原版）时，和以前一样只有一个下载项
       - name: Upload result
+        if: ${{ env.CUSTOM_BRAND != '1' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ env.ARTIFACT_NAME }}
