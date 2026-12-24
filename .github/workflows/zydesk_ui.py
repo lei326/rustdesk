@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 改动脚本（版本 7）。
+"""ZyDesk 改动脚本（版本 8）。
 
 编译时由 my-windows-build.yml 调用，直接修改官方源码：
   1. 主色从蓝色改成青绿色
@@ -67,6 +67,18 @@
        “允许回退到不安全的 TLS”“禁用 UDP”这几项；改安装包的文件名也不能再把软件指向别的服务器
      - 下载更新时留在临时文件夹里的旧安装包，过一小时后会被清掉
  21. （版本 7）文字再过一遍：统一称呼“您”，“提权 / UAC / 打洞”等说法换成普通用户看得懂的话
+ 22. （版本 8）当前服务器用不了的几项，在 ZY_LOCK_SERVER=1 的版本里一并不显示：
+     - 设置 -> 安全 里的“更改设备代码”（开源版服务器不支持，点了只会提示“服务器暂不支持”）
+     - 设置 -> 常规 -> 其他 里的“启用 UDP 直连”“启用 IPv6 直连”“启用 WebRTC 直连”
+       （开源版服务器不转发这三种直连需要的信息，开不开都一样）
+     - 设置 -> 安全 -> 双重认证 里的“Telegram 机器人”（要直接访问 Telegram）
+     设备卡片右键菜单里的“WOL”翻译成“局域网唤醒”
+ 23. （版本 8）设置 -> 常规 -> 其他 里重新提供“自动更新”这个选项（默认不勾，和官方一样）。
+     勾上以后，后台服务会在没有远程连接的时候自己下载、校验、安装新版本，不弹权限确认；
+     启动时也不再弹“发现新版本”
+ 24. （版本 8）安装包解压时留在 %LOCALAPPDATA% 下的那个文件夹，装好以后会自动清掉：
+     没有程序正在从里面运行、并且安装包最近 10 分钟没有被用过，才会清
+ 25. （版本 8）“关于”页可以显示“官方网站”链接（环境变量 ZY_WEBSITE；不给就不显示）
 
 每一处都是“找到原文 -> 换成新文”。原文找不到、或者次数不对时，脚本会报错停下，
 不会编出改了一半的东西。它只改这次编译用的临时副本，不改仓库里的源码。
@@ -77,7 +89,8 @@
   ZY_UPDATE_PUBKEY    升级签名钥匙的“公开部分”（64 位十六进制）；没有就不启用自动升级
   ZY_ABOUT_OSS        “关于”页显不显示“开源软件声明”入口：1 显示（默认），0 不显示
   ZY_HIDE_ACCOUNT     1（默认）不显示账号相关的入口；0 显示
-  ZY_LOCK_SERVER      1 不显示服务器设置、不认文件名里的服务器；0（默认）和官方一样
+  ZY_LOCK_SERVER      1 不显示服务器设置和当前服务器用不了的几项、不认文件名里的服务器；0（默认）和官方一样
+  ZY_WEBSITE          官网地址，如 https://www.example.com；给了以后“关于”页显示“官方网站”
 
 本文件和它改出来的界面代码一样，按 GNU AGPL-3.0 许可发布。
 """
@@ -87,7 +100,7 @@ import os
 import re
 import sys
 
-UI_VERSION = "7"
+UI_VERSION = "8"
 
 ROOT = os.environ.get("ZY_ROOT", ".")
 
@@ -673,6 +686,11 @@ patch(HOME, "主界面：新布局的代码", r"""  buildRightPane(BuildContext 
       return;
     }
     if (!bind.mainIsInstalled()) {
+      return;
+    }
+    // ZyDesk: with "Auto update" ticked the background service installs the new
+    // version by itself; no prompt then.
+    if (mainGetBoolOptionSync(kOptionAllowAutoUpdate)) {
       return;
     }
     _zyUpdatePrompted = true;
@@ -1456,6 +1474,9 @@ const double _kTabWidth = 160;
 // ZyDesk: whether the About page links to the open-source notices
 // (set at build time).
 const bool _kZyAboutOssLink = __ZY_ABOUT_OSS__;
+// ZyDesk: the address of the official website; empty when there is none yet
+// (set at build time).
+const String _kZyWebsite = '__ZY_WEBSITE__';
 """)
 
 patch(SETTING, "设置页：左边的分类和右边的内容用同一种底色（主窗口里只有一条侧栏）", r"""    return Scaffold(
@@ -1484,11 +1505,11 @@ patch(SETTING, "设置页：可以开关“启动时检查软件更新”", r"""
           'Check for software update on startup',
 """)
 
-patch(SETTING, "设置页：暂不提供“后台静默自动更新”这个选项", r"""    final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||
+patch(SETTING, "设置页：“自动更新”选项只在已安装的 Windows 版里提供（和官方一样）", r"""    final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||
     (isMacOS && bind.mainIsInstalled() && bind.mainIsInstalledDaemon(prompt: false) && !bind.isCustomClient());
-""", r"""    // ZyDesk: the silent background update is not offered yet; new versions are
-    // announced with a prompt on the home page instead.
-    const showAutoUpdate = false;
+""", r"""    // ZyDesk: offered in the installed Windows program, as in the original. When it
+    // is ticked, the background service installs new versions by itself.
+    final showAutoUpdate = isWindows && bind.mainIsInstalled();
 """)
 
 # ---------------------------------------------------------------- 7. 检查新版本（界面部分）
@@ -1499,6 +1520,11 @@ patch(COMMON, "改了名字的版本也检查新版本", r"""void checkUpdate() 
       platformFFI.registerEventHandler(
 """, r"""/// ZyDesk: our own version number, baked in at build time.
 const String kZyVersion = '__ZY_VERSION__';
+
+/// ZyDesk: true when this build does not offer what its server cannot do
+/// (a built-in switch, turned on in common.rs).
+bool get zyHideUnsupported =>
+    bind.mainGetBuildinOption(key: 'zy-hide-unsupported') == 'Y';
 
 void checkUpdate() {
   if (!isWeb) {
@@ -2450,23 +2476,43 @@ pub fn zy_uninstall_prelude(args: &[String]) -> bool {
     }
 }
 
-/// ZyDesk: the command that removes the folder into which the downloaded single-file
-/// exe unpacked itself (%LOCALAPPDATA%\<name in lower case>), for the end of the
-/// uninstall script. Empty unless that folder is clearly the unpacker's own: it holds
-/// the program and the unpacker's list of files, and this process does not run from it.
-fn zy_remove_unpack_dir_cmd() -> String {
+/// ZyDesk: where the downloaded single-file installer unpacks the program:
+/// <the account's local application data>\<name in lower case>. The folder is looked
+/// up the same way the installer does it. Says nothing about whether it exists.
+fn zy_unpack_dir_path() -> Option<PathBuf> {
+    let base = hbb_common::directories_next::BaseDirs::new()?;
+    let name = crate::get_app_name().trim().to_lowercase();
+    if name.is_empty() {
+        return None;
+    }
+    let dir = base.data_local_dir().join(name);
+    if dir.is_absolute() {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+/// ZyDesk: that folder, when it clearly is the installer's own: it holds the program
+/// and the installer's marker file, and this process does not run from it.
+fn zy_unpack_dir() -> Option<PathBuf> {
+    let dir = zy_unpack_dir_path()?;
     let app_name = crate::get_app_name();
-    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
-        return String::new();
-    };
-    let dir = PathBuf::from(base).join(app_name.to_lowercase());
     if !dir.join(format!("{app_name}.exe")).is_file() || !dir.join("meta.toml").is_file() {
-        return String::new();
+        return None;
     }
     match std::env::current_exe() {
-        Ok(exe) if !exe.starts_with(&dir) => {}
-        _ => return String::new(),
+        Ok(exe) if !exe.starts_with(&dir) => Some(dir),
+        _ => None,
     }
+}
+
+/// ZyDesk: the command that removes that folder, for the end of the uninstall
+/// script. Empty when there is no such folder or its path cannot go into a script.
+fn zy_remove_unpack_dir_cmd() -> String {
+    let Some(dir) = zy_unpack_dir() else {
+        return String::new();
+    };
     let Some(dir) = dir.to_str() else {
         return String::new();
     };
@@ -2474,6 +2520,73 @@ fn zy_remove_unpack_dir_cmd() -> String {
         return String::new();
     }
     format!("\n    if exist \"{dir}\" rd /s /q \"{dir}\"\n")
+}
+
+/// ZyDesk: how long the installer must have been left alone before its files count
+/// as left over.
+const ZY_UNPACK_IDLE: Duration = Duration::from_secs(10 * 60);
+
+/// ZyDesk: remove what the installer left behind, once nothing uses it any more.
+fn zy_remove_unpack_leftovers() {
+    let Some(path) = zy_unpack_dir_path() else {
+        return;
+    };
+    // The folder is first moved to this name and then removed.
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    let mut old_name = name.to_os_string();
+    old_name.push(".zy-old");
+    let old = path.with_file_name(old_name);
+    // What an earlier round moved away but could not remove completely.
+    if old.is_dir() {
+        let _ = fs::remove_dir_all(&old);
+    }
+    let Some(dir) = zy_unpack_dir() else {
+        return;
+    };
+    // The installer rewrites its marker file at the end of every run. A recent
+    // marker means the installer has just been used: its setup window may still be
+    // open, or an update may still be copying files out of this folder.
+    let idle = fs::metadata(dir.join("meta.toml"))
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.elapsed().ok());
+    if !idle.is_some_and(|idle| idle >= ZY_UNPACK_IDLE) {
+        return;
+    }
+    // A copy that is running keeps its program file in use, and the file cannot be
+    // opened for writing then.
+    let exe = dir.join(format!("{}.exe", crate::get_app_name()));
+    if fs::OpenOptions::new().write(true).open(&exe).is_err() {
+        return;
+    }
+    // Moved aside in one step. Windows refuses this while any program still has a
+    // file of the folder open; and once it is done, an installer that is started
+    // now finds no folder and unpacks a complete new one.
+    if fs::rename(&dir, &old).is_err() {
+        return;
+    }
+    match fs::remove_dir_all(&old) {
+        Ok(()) => log::info!("Removed the installer's leftover files in {}", dir.display()),
+        Err(err) => log::warn!("Could not remove all of {}: {}", old.display(), err),
+    }
+}
+
+/// ZyDesk: called once by the tray icon and once by the background server of the
+/// installed program. From then on, every half hour, the installer's leftover files
+/// under the account of that process are removed if nothing uses them.
+pub fn zy_watch_unpack_leftovers() {
+    if !crate::common::zy_is_installed_copy() {
+        return;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(2 * 60));
+        loop {
+            zy_remove_unpack_leftovers();
+            std::thread::sleep(Duration::from_secs(30 * 60));
+        }
+    });
 }
 
 /// ZyDesk: open the main window of the installed program, and come back once that
@@ -2581,6 +2694,9 @@ patch(RS_MAIN, "已装了同一版或更新的版本时，双击下载的 exe �
 # 直接把需要的几个打开，效果和官方的定制版完全一样，走的也是官方自己的判断代码：
 #   disable-account / disable-ab     不显示登录、账号页、“我的设备”、“可访问的设备”
 #   hide-server-settings / hide-websocket-settings   设置 -> 网络 里不显示服务器和 WebSocket
+#   disable-change-id                不显示“更改设备代码”（版本 8）
+# 另外还有一个自己的开关 zy-hide-unsupported（版本 8），界面代码读它来决定显不显示
+# “UDP / IPv6 / WebRTC 直连”和“Telegram 机器人”。
 patch(RS_COMMON, "面向客户的开关：程序启动时打开内置开关", r"""pub fn load_custom_client() {
     #[cfg(debug_assertions)]
 """, r"""/// ZyDesk: switches of the customer build, chosen when it is compiled.
@@ -2601,6 +2717,10 @@ fn zy_builtin_settings() {
         let mut builtin = config::BUILTIN_SETTINGS.write().unwrap();
         builtin.insert("hide-server-settings".to_owned(), "Y".to_owned());
         builtin.insert("hide-websocket-settings".to_owned(), "Y".to_owned());
+        // What that server cannot do is not offered either: changing the ID, and
+        // (read by the settings page) the connection kinds it does not pass on.
+        builtin.insert("disable-change-id".to_owned(), "Y".to_owned());
+        builtin.insert("zy-hide-unsupported".to_owned(), "Y".to_owned());
     }
 }
 
@@ -2692,6 +2812,32 @@ patch(RS_MAIN, "安装助手；卸载前先确认", r"""            if args[0] =
                 }
                 return None;
             } else if args[0] == "--update" {
+""")
+
+patch(RS_MAIN, "右下角图标运行期间，顺带清掉安装包留下的解压文件夹", r"""        } else if args[0] == "--tray" {
+            if !crate::check_process("--tray", true) {
+                crate::tray::start_tray();
+            }
+            return None;
+""", r"""        } else if args[0] == "--tray" {
+            if !crate::check_process("--tray", true) {
+                // ZyDesk: while the tray icon lives, it tidies up what the installer
+                // left behind in this user's folders.
+                #[cfg(windows)]
+                crate::platform::windows::zy_watch_unpack_leftovers();
+                crate::tray::start_tray();
+            }
+            return None;
+""")
+
+patch(RS_MAIN, "后台服务那一份同样清理（自动更新时解压在它自己名下的文件夹）", r"""            #[cfg(windows)]
+            crate::privacy_mode::restore_reg_connectivity(true, false);
+""", r"""            #[cfg(windows)]
+            crate::privacy_mode::restore_reg_connectivity(true, false);
+            // ZyDesk: an automatic update unpacks the new version under the account of
+            // this background process; the same tidying up applies there.
+            #[cfg(windows)]
+            crate::platform::windows::zy_watch_unpack_leftovers();
 """)
 
 # ---------------------------------------------------------------- 9f. 双击安装包后最先出现的小窗（版本 7）
@@ -3917,6 +4063,65 @@ patch(UPDPROG, "升级：下载进度条换成自己的颜色和粗细", r"""   
       valueColor: const AlwaysStoppedAnimation<Color>(MyTheme.accent),
 """)
 
+# ---------------------------------------------------------------- 9g. 当前服务器用不了的几项；官网链接（版本 8）
+#
+# 这三种直连都要靠服务器把双方的额外信息互相转交；开源版服务器只转交最基本的那几项，
+# 所以开不开都一样（实际走的是 TCP 直连，不通就走中继）。Telegram 机器人要直接访问 Telegram。
+patch(SETTING, "设置页：服务器不转发的三种直连，不显示它们的开关", r"""        _OptionCheckBox(
+          context,
+          'Enable UDP hole punching',
+          kOptionEnableUdpPunch,
+          isServer: false,
+        ),
+        _OptionCheckBox(
+          context,
+          'Enable IPv6 P2P connection',
+          kOptionEnableIpv6Punch,
+          isServer: false,
+        ),
+      ],
+      if (!incomingOnly) ...webrtcOptions(context),
+""", r"""        // ZyDesk: the next two, and WebRTC below, need a server that passes the
+        // extra connection details on. Not offered when the build says its server
+        // does not.
+        if (!zyHideUnsupported)
+          _OptionCheckBox(
+            context,
+            'Enable UDP hole punching',
+            kOptionEnableUdpPunch,
+            isServer: false,
+          ),
+        if (!zyHideUnsupported)
+          _OptionCheckBox(
+            context,
+            'Enable IPv6 P2P connection',
+            kOptionEnableIpv6Punch,
+            isServer: false,
+          ),
+      ],
+      if (!incomingOnly && !zyHideUnsupported) ...webrtcOptions(context),
+""")
+
+patch(SETTING, "设置页：双重认证里不显示“Telegram 机器人”", r"""          tfa,
+          bot,
+          trust,
+""", r"""          tfa,
+          // ZyDesk: the bot needs direct access to Telegram.
+          if (!zyHideUnsupported) bot,
+          trust,
+""")
+
+patch(SETTING, "“关于”页：有官网地址时显示“官方网站”", r"""                    if (_kZyAboutOssLink)
+                      _zyLink(context, 'Open-source notices', () {
+""", r"""                    if (_kZyWebsite.isNotEmpty)
+                      _zyLink(context, 'Official website', () {
+                        launchUrlString(_kZyWebsite);
+                      }),
+                    if (_kZyAboutOssLink)
+                      _zyLink(context, 'Open-source notices', () {
+""")
+
+
 # ---------------------------------------------------------------- 10. 中文翻译
 
 # 界面代码里写的是英文（左边），中文界面显示右边；别的语言显示英文原文。
@@ -3984,10 +4189,16 @@ CN_NEW = [
     ("Are you sure you want to uninstall RustDesk?", "确定要卸载 RustDesk 吗？"),
     ("After uninstalling, other devices can no longer control this device remotely.", "卸载后，其他设备将无法远程控制本设备。"),
     ("2FA", "双重认证"),
+    ("WOL", "局域网唤醒"),
+    ("Official website", "官方网站"),
+    ("RDP", "远程桌面连接 (RDP)"),
+    ("Token", "令牌 (Token)"),
 ]
 
 # 官方已有的中文说法，换成行业里通用的叫法：（英文原文，官方的中文，新的中文）
 CN_CHANGE = [
+    ("length>=8", "长度不小于 8", "至少 8 位"),
+    ("enable-bot-tip", "如果您启用此功能，您可以从您的机器人接收双重认证码，亦可作为连线通知之用。", "启用后，可以通过您的机器人接收双重认证验证码，也可以接收连接通知。"),
     ("connecting_status", "正在接入 RustDesk 网络...", "正在连接服务器..."),
     ("not_ready_status", "未就绪，请检查网络连接", "未连接到服务器，请检查网络连接"),
     ("Service is not running", "服务未运行", "远程服务已暂停，本设备暂不可被远程控制"),
@@ -4185,6 +4396,8 @@ CN_CHANGE = [
 # 官方的中文里带引号、花括号或换行符号的词条，上面那种写法表达不了，这里整行替换：
 # （官方的整行，新的整行）。左右两边都是源码里的原样写法
 CN_RAW = [
+    (r'''        ("enable-bot-desc", "1. 开启与 @BotFather 的对话。\n2. 发送命令 \"/newbot\"。 您将在完成此步骤后收到权杖 (Token)。\n3. 开始与您刚创建的机器人的对话。发送一则以正斜杠 (\"/\") 开头的消息来启用它，例如 \"/hello\"。"),''',
+     r'''        ("enable-bot-desc", "1. 打开与 @BotFather 的对话。\n2. 发送命令 \"/newbot\"，完成后您会收到令牌 (Token)。\n3. 打开与刚创建的机器人的对话，发送一条以斜杠 (\"/\") 开头的消息来启用它，例如 \"/hello\"。"),'''),
     (r'''        ("Downloading {}", "正在下载 {}"),''',
      r'''        ("Downloading {}", "正在下载 {} 更新"),'''),
     (r'''        ("{}-to-update-tip", "即将关闭 {} ，并安装新版本。"),''',
@@ -4302,8 +4515,14 @@ def main():
     lock_server = (os.environ.get("ZY_LOCK_SERVER") or "0").strip()
     if lock_server not in ("0", "1"):
         fail(f"ZY_LOCK_SERVER 只能是 1（不显示服务器设置）或 0（显示，默认），现在是：{lock_server}")
+    # 官网地址（可以不给）。只接受最普通的写法，这样它原样写进界面代码也不会出岔子
+    website = (os.environ.get("ZY_WEBSITE") or "").strip()
+    if website and not re.fullmatch(r"https?://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]{0,200})?", website):
+        fail(f"官网地址的写法不对：{website}。应当像 https://www.example.com 这样，以 http:// 或 https:// 开头，"
+             "后面只有字母、数字、点、横线和斜杠")
     values = {
         "__ZY_SOURCE_URL__": source_url,
+        "__ZY_WEBSITE__": website,
         "__ZY_VERSION__": version,
         "__ZY_ABOUT_OSS__": "true" if about_oss == "1" else "false",
         "__ZY_HIDE_ACCOUNT__": "true" if hide_account == "1" else "false",
@@ -4395,7 +4614,8 @@ def main():
             f.write("- 自动升级：" + ("已启用（只认你的签名钥匙）\n" if update_enabled else "未启用（仓库里还没有配置签名钥匙 ZYDESK_UPDATE_KEY）\n"))
             f.write("- “关于”页的“开源软件声明”入口：" + ("显示\n" if about_oss == "1" else "不显示（声明只随安装目录里的文件和安装界面的协议提供）\n"))
             f.write("- 账号相关的入口（登录、我的设备、可访问的设备）：" + ("不显示\n" if hide_account == "1" else "显示\n"))
-            f.write("- 设置里的服务器地址等选项：" + ("不显示（服务器已内置，改文件名也不能换服务器）\n" if lock_server == "1" else "显示\n"))
+            f.write("- 设置里的服务器地址等选项：" + ("不显示（服务器已内置，改文件名也不能换服务器；当前服务器用不了的几项也不显示）\n" if lock_server == "1" else "显示\n"))
+            f.write("- “关于”页的“官方网站”链接：" + (f"{website}\n" if website else "不显示（没有填官网地址）\n"))
 
 
 if __name__ == "__main__":

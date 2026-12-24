@@ -4,12 +4,12 @@
 #   仓库页面 -> Actions -> 左侧选“编译我的 Windows 版” -> Run workflow -> 填名字 -> Run
 #   跑完后在这次运行页面最下面的 Artifacts 里下载：
 #     软件名字_Setup.exe（例如 ZyDesk_Setup.exe）   安装包。下载下来就是这一个文件，不用解压
-#     server-update-版本号              发布在线更新时传到服务器上的那一包（配置了签名钥匙才有）
+#     server-update-版本号              发布在线更新、更新官网时传到服务器上的那一包（配置了签名钥匙才有）
 #
 # 这个文件只是把官方 flutter-build.yml 里“Windows x64”那一段单独拿出来，
 # 去掉了签名、MSI 和其他平台，并在编译前加了“应用自定义设置”“改代码”“换图标”几步。
 #
-# 脚本版本 8（2026-12-23）。填了软件名字时，除了改名、内置服务器、换图标，还会：
+# 脚本版本 9（2026-12-24）。填了软件名字时，除了改名、内置服务器、换图标，还会：
 #   - 把默认显示方式改成“适应窗口”
 #   - 运行同一个目录里的 zydesk_ui.py，把软件改成自己的样子
 #     （新的主界面、设备改名、青绿色主色、重做的“关于”页和安装界面、开关不再重开窗口）
@@ -35,7 +35,14 @@
 #   - （版本 8）运行时多两个勾选项，默认都不勾，适合发给客户的版本：
 #     “显示账号相关入口”    不勾 = 登录、我的设备、可访问的设备这些要账号后台才能用的入口不显示
 #     “显示服务器设置”      不勾 = 内置了服务器时，设置里不显示服务器地址等选项，改文件名也不能换服务器
-#     需要配套的 zydesk_ui.py 是版本 7 或更新的。
+#   - （版本 9）“显示服务器设置”不勾时，当前这种服务器用不了的几项也一并不显示：
+#     更改设备代码、启用 UDP / IPv6 / WebRTC 直连、Telegram 机器人。
+#     （以后如果换成支持这些功能的服务器，勾上这一项重新编译，它们就回来了。）
+#   - （版本 9）运行时多一栏“官网地址”，可以不填。填了以后“关于”页会多一个“官方网站”链接。
+#   - （版本 9）发布用的那一包（server-update-版本号）里多三个文件，给官网用：
+#     site.json（软件名字、版本、这一版对应的源代码地址）、LICENSE.txt、NOTICE.txt。
+#     服务器上运行 sudo zydesk-publish 时，官网上的版本号、下载按钮和开源软件声明会一起更新。
+#     需要配套的 zydesk_ui.py 是版本 8 或更新的。
 # 不填软件名字时，以上都不做，编出来的就是官方原版。
 # 需要两个文件都在 .github/workflows/ 目录里：my-windows-build.yml 和 zydesk_ui.py。
 # 依据的官方版本：rustdesk/rustdesk 提交 0d0ed8b3ebaffb79f996c24dd583f84fc1c8ce37（1.5.5）。
@@ -78,10 +85,15 @@ on:
         required: false
         default: false
       show_server_settings:
-        description: "在设置里显示服务器地址等选项（发给客户的版本不要勾）"
+        description: "在设置里显示服务器地址等选项，以及当前服务器用不了的几项（发给客户的版本不要勾）"
         type: boolean
         required: false
         default: false
+      website:
+        description: "官网地址，可以不填。填了以后“关于”页显示“官方网站”链接。例如 https://www.example.com"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -138,6 +150,11 @@ jobs:
           hide_account = "0" if ticked("show_account") else "1"
           # 只有内置了服务器，才谈得上“不让改服务器”
           lock_server = "1" if (inputs.get("server") or "").strip() and not ticked("show_server_settings") else "0"
+          # 官网地址（可以不填）。写法不对就在这里停下，不用等四十多分钟
+          website = (inputs.get("website") or "").strip()
+          if website and not re.fullmatch(r"https?://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]{0,200})?", website):
+              print("::error::website 不合格：应当像 https://www.example.com 这样，以 http:// 或 https:// 开头，后面只有字母、数字、点、横线和斜杠")
+              sys.exit(1)
 
           # 这一步一开始就把“这次带不带自动升级”写在运行页面下方，不用等编完才知道
           if run == "1":
@@ -164,11 +181,11 @@ jobs:
           if run == "1" and not os.path.isfile(".github/workflows/zydesk_ui.py"):
               print("::error::找不到 .github/workflows/zydesk_ui.py。请把 zydesk_ui.py 也上传到仓库的 .github/workflows/ 目录（和 my-windows-build.yml 放在一起）")
               sys.exit(1)
-          # 两个文件要配套：这一版编译脚本需要版本 7 或更新的 zydesk_ui.py
+          # 两个文件要配套：这一版编译脚本需要版本 8 或更新的 zydesk_ui.py
           if run == "1":
               ui_text = open(".github/workflows/zydesk_ui.py", encoding="utf-8", errors="replace").read()
               v = re.search(r'^UI_VERSION = "([0-9]+)"', ui_text, re.M)
-              if not v or int(v.group(1)) < 7:
+              if not v or int(v.group(1)) < 8:
                   print("::error::仓库里的 zydesk_ui.py 是旧版本，和这个编译脚本不配套。请把新的 zydesk_ui.py 也上传到 .github/workflows/ 目录（覆盖旧的）")
                   sys.exit(1)
           # 许可证全文要随软件一起放进安装目录（编译快结束时才用到）。缺了它不要等编完才报错，这里先查
@@ -184,6 +201,7 @@ jobs:
               f.write(f"about_oss={about_oss}\n")
               f.write(f"hide_account={hide_account}\n")
               f.write(f"lock_server={lock_server}\n")
+              f.write(f"website={website}\n")
           print("run =", run, "| flutter =", m.group(1))
           if run == "0":
               print("没有填软件名字：不改界面，所以没有东西要检查。")
@@ -217,6 +235,7 @@ jobs:
           ZY_ABOUT_OSS: ${{ steps.plan.outputs.about_oss }}
           ZY_HIDE_ACCOUNT: ${{ steps.plan.outputs.hide_account }}
           ZY_LOCK_SERVER: ${{ steps.plan.outputs.lock_server }}
+          ZY_WEBSITE: ${{ steps.plan.outputs.website }}
         run: python3 .github/workflows/zydesk_ui.py
 
       - name: Analyze the changed code
@@ -362,6 +381,7 @@ jobs:
           ticked = lambda key: str(inputs.get(key)).strip().lower() in ("true", "1", "yes", "on")
           show_account = ticked("show_account")
           show_server_settings = ticked("show_server_settings")
+          website = (inputs.get("website") or "").strip()
           version = os.environ["VERSION"]
           for hidden in (server, key):
               if hidden:
@@ -377,6 +397,8 @@ jobs:
               fail("key 不合格：应该是 44 个字符、以 = 结尾的一串（服务器上 id_ed25519.pub 文件的内容）")
           if bool(server) != bool(key):
               fail("server 和 key 要么都填，要么都留空")
+          if website and not re.fullmatch(r"https?://[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]{0,200})?", website):
+              fail("website 不合格：应当像 https://www.example.com 这样，以 http:// 或 https:// 开头，后面只有字母、数字、点、横线和斜杠")
           # 自己的版本号（和官方的内核版本号 1.5.5 分开）。不填就用“这是第几次运行”自动生成：
           # 第 8 次 -> 1.0.8，第 123 次 -> 1.1.23，所以每次编译都比上一次大
           if my_version:
@@ -481,6 +503,8 @@ jobs:
               "ZY_ABOUT_OSS": about_oss,
               "ZY_HIDE_ACCOUNT": hide_account,
               "ZY_LOCK_SERVER": lock_server,
+              # “关于”页的“官方网站”链接（没填就是空的，不显示）
+              "ZY_WEBSITE": website if name else "",
           }
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
               for k, v in values.items():
@@ -489,7 +513,7 @@ jobs:
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write("## 这次编译的设置\n\n")
-              f.write("- 编译脚本版本：8\n")
+              f.write("- 编译脚本版本：9\n")
               f.write(f"- 软件名字：`{base}`" + ("" if name else "（没有改名）") + "\n")
               f.write("- 内置服务器：已内置（地址不在这里显示）\n" if server else "- 内置服务器：没有内置（使用官方公共服务器）\n")
               if name:
@@ -881,11 +905,13 @@ jobs:
           ls -l ./output
           sha256sum ./output/*.exe
 
-      # 生成三个“升级文件”（下一步会把它们和带版本号的 exe 放进同一包）：
+      # 生成三个“升级文件”和三个给官网用的文件（下一步会把它们和带版本号的 exe 放进同一包）：
       #   rustdesk-update.json      这个版本的说明：版本号、安装包的下载地址、大小、指纹（SHA-256）
       #   rustdesk-update.json.sig  用签名钥匙对上面这份说明签的名
       #   latest.json               一句话：“最新版本是哪个”
       # 已安装的软件先看 latest.json，发现有新版本就取说明和签名，验过签名、核对过大小和指纹才安装。
+      #   site.json                 给官网用：软件名字、版本、安装包叫什么、这一版对应的源代码地址
+      #   LICENSE.txt / NOTICE.txt  和安装目录里那两份一样，官网上的“许可证全文”“开源软件声明”链接指向它们
       - name: Make update files
         if: ${{ env.CUSTOM_BRAND == '1' }}
         shell: python
@@ -995,16 +1021,39 @@ jobs:
           }
           latest = {"url": f"{base}rustdesk/rustdesk/releases/tag/{version}"}
 
+          # 给官网用的说明。里面没有服务器地址，也没有任何钥匙
+          repo = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+          sha = (os.environ.get("GITHUB_SHA") or "").strip()
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}", repo):
+              fail("读不到仓库名（GITHUB_REPOSITORY），没法写出源代码地址")
+          site = {
+              "schema_version": 1,
+              "app": os.environ["APP_EXE"][:-4],
+              "version": version,
+              "setup_name": os.environ["SETUP_EXE"],
+              "file_name": out_name,
+              "source_url": f"https://github.com/{repo}",
+              "source_commit": sha if re.fullmatch(r"[0-9a-f]{40}", sha) else "",
+              "base": "RustDesk " + os.environ["VERSION"],
+              "built_at": meta["published_at"],
+          }
+
           out = pathlib.Path("output")
           (out / "rustdesk-update.json").write_bytes(meta_bytes)
           (out / "rustdesk-update.json.sig").write_bytes((json.dumps(sig_doc, indent=2) + "\n").encode("ascii"))
           (out / "latest.json").write_bytes((json.dumps(latest) + "\n").encode("ascii"))
+          (out / "site.json").write_bytes((json.dumps(site, ensure_ascii=True, indent=2) + "\n").encode("ascii"))
+          for name in ("LICENSE.txt", "NOTICE.txt"):
+              text = pathlib.Path("rustdesk") / name
+              if not text.is_file():
+                  fail(f"找不到 rustdesk/{name}（编译脚本内部错误：“放入许可证和声明文件”那一步应当已经写好它）")
+              (out / name).write_bytes(text.read_bytes())
           print(f"升级文件已生成：版本 {version}，安装包 {len(data)} 字节")
           summary.write(f"- 升级文件：已生成（版本 `{version}`）\n")
 
       # 把成品分成两份（只在填了软件名字时）：
       #   output/installer/软件名字_Setup.exe   安装包：名字固定，不带版本号。发给别人、自己安装都用它
-      #   output/server/                  发布在线更新用的一包：带版本号的同一个 exe + 三个升级文件
+      #   output/server/                  发布在线更新用的一包：带版本号的同一个 exe + 三个升级文件 + 三个给官网用的文件
       # 两个 exe 是同一个文件的两份拷贝，所以升级文件里记的大小和指纹对两份都成立。
       - name: Arrange the downloads
         if: ${{ env.CUSTOM_BRAND == '1' }}
@@ -1016,6 +1065,7 @@ jobs:
           if [ -f ./output/rustdesk-update.json ]; then
             mkdir -p ./output/server
             mv "./output/$OUT_NAME" ./output/rustdesk-update.json ./output/rustdesk-update.json.sig ./output/latest.json ./output/server/
+            mv ./output/site.json ./output/LICENSE.txt ./output/NOTICE.txt ./output/server/
             a=$(sha256sum "./output/installer/$SETUP_EXE" | cut -d' ' -f1)
             b=$(sha256sum "./output/server/$OUT_NAME" | cut -d' ' -f1)
             if [ "$a" != "$b" ]; then
@@ -1040,7 +1090,7 @@ jobs:
             echo
             echo "- **$SETUP_EXE**：安装包。发给别人、自己安装都用它。下载下来就是这一个文件，不用解压；双击它就进入安装界面。"
             if [ -d ./output/server ]; then
-              echo "- **$UPDATE_PKG**：发布在线更新用的。原样传到你的服务器上，再运行 \`sudo zydesk-publish\`；不用解压，也不用发给别人。"
+              echo "- **$UPDATE_PKG**：发布用的。原样传到你的服务器上，再运行 \`sudo zydesk-publish\`：已安装的软件会收到更新，官网上的版本号和下载按钮也跟着更新。不用解压，也不用发给别人。"
             else
               echo "- 这次没有发布在线更新用的那一包（没有配置签名钥匙，或者没有填服务器地址）。"
             fi
@@ -1067,7 +1117,7 @@ jobs:
           path: ./output/installer/*
           if-no-files-found: error
 
-      # 发布在线更新用的那一包（压缩包里是：带版本号的 exe + 三个升级文件）
+      # 发布用的那一包（压缩包里是：带版本号的 exe + 三个升级文件 + 三个给官网用的文件）
       - name: Upload update package
         if: ${{ env.CUSTOM_BRAND == '1' && env.HAS_UPDATE_PKG == '1' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
