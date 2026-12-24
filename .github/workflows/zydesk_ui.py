@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 改动脚本（版本 6）。
+"""ZyDesk 改动脚本（版本 7）。
 
 编译时由 my-windows-build.yml 调用，直接修改官方源码：
   1. 主色从蓝色改成青绿色
@@ -48,6 +48,25 @@
      那时这些声明只随安装目录里的 LICENSE.txt / NOTICE.txt 和安装界面的协议链接提供
  16. （版本 6）设置不再是标题栏上的第二个标签页，而是主窗口左侧菜单“设置”对应的一页；
      设置 -> 常规 里可以开关“启动时检查软件更新”
+ 17. （版本 7）安装时的权限确认显示软件自己的名字：
+     - 点“立即安装”时，系统的权限确认框里显示的是本软件，不再是“Windows 命令处理程序”；
+       安装由本软件的一个不带窗口的“助手”进程以管理员权限完成，安装界面本身、
+       装完后启动的右下角图标和主界面仍然是普通权限
+     - 安装界面上不再有“如果系统弹出权限确认……”那句提示
+     - 《软件许可协议》在安装窗口里直接显示（内容是随软件带的 NOTICE.txt 和 LICENSE.txt），
+       不再跳转到外部网页
+     - 文件名里带 _Lite / -Lite / Portable 的那一份是“免安装版”：双击直接运行，不进安装界面
+ 18. （版本 7）卸载：先问一句“确定要卸载吗”；权限确认框里显示的是本软件；
+     卸载过程不再闪出黑色的命令行窗口；顺带删掉安装包解压时留在
+     %LOCALAPPDATA% 下的那个文件夹；开始菜单和安装目录里的卸载入口用界面语言命名（卸载 xxx）
+ 19. （版本 7）双击安装包后最先出现的那个小窗（解压时）：紫灰色 + “Loading...”
+     改成青绿色 + “正在加载...”
+ 20. （版本 7）面向客户的清理（都可以在编译时改回去）：
+     - ZY_HIDE_ACCOUNT=1（默认）：账号后台搭好之前，不显示登录、“我的设备”、“可访问的设备”
+     - ZY_LOCK_SERVER=1：服务器已经内置时，设置里不显示服务器地址、WebSocket、
+       “允许回退到不安全的 TLS”“禁用 UDP”这几项；改安装包的文件名也不能再把软件指向别的服务器
+     - 下载更新时留在临时文件夹里的旧安装包，过一小时后会被清掉
+ 21. （版本 7）文字再过一遍：统一称呼“您”，“提权 / UAC / 打洞”等说法换成普通用户看得懂的话
 
 每一处都是“找到原文 -> 换成新文”。原文找不到、或者次数不对时，脚本会报错停下，
 不会编出改了一半的东西。它只改这次编译用的临时副本，不改仓库里的源码。
@@ -57,14 +76,18 @@
   ZY_VERSION          这次编译的版本号，如 1.0.12
   ZY_UPDATE_PUBKEY    升级签名钥匙的“公开部分”（64 位十六进制）；没有就不启用自动升级
   ZY_ABOUT_OSS        “关于”页显不显示“开源软件声明”入口：1 显示（默认），0 不显示
+  ZY_HIDE_ACCOUNT     1（默认）不显示账号相关的入口；0 显示
+  ZY_LOCK_SERVER      1 不显示服务器设置、不认文件名里的服务器；0（默认）和官方一样
 
 本文件和它改出来的界面代码一样，按 GNU AGPL-3.0 许可发布。
 """
+import base64
+import hashlib
 import os
 import re
 import sys
 
-UI_VERSION = "6"
+UI_VERSION = "7"
 
 ROOT = os.environ.get("ZY_ROOT", ".")
 
@@ -95,6 +118,8 @@ PEERSVIEW = "flutter/lib/common/widgets/peers_view.dart"
 RUNNER = "flutter/windows/runner/main.cpp"
 TABPAGE = "flutter/lib/desktop/pages/desktop_tab_page.dart"
 RS_FFI = "src/flutter_ffi.rs"
+PK_UI = "libs/portable/src/ui.rs"
+PK_LABEL = "libs/portable/src/res/label.png"
 
 PATCHES = []
 
@@ -1750,7 +1775,11 @@ patch(RS_WIN, "安装后总是启动右下角图标", r"""    if Config::get_opt
     }
     std::thread::sleep(std::time::Duration::from_millis(300));
 """, r"""    // ZyDesk: the tray icon is always there; "paused" no longer takes it away.
-    allow_err!(std::process::Command::new(&exe).arg("--tray").spawn());
+    // The setup helper runs with administrator rights, so it leaves the icon to the
+    // setup window, which starts it with the ordinary rights of the logged-in user.
+    if zy_helper_request().is_none() {
+        allow_err!(std::process::Command::new(&exe).arg("--tray").spawn());
+    }
     std::thread::sleep(std::time::Duration::from_millis(300));
 """)
 
@@ -1888,6 +1917,20 @@ pub(crate) fn zy_wants_setup() -> bool {
         return false;
     }
     if zy_is_installed_copy() {
+        return false;
+    }
+    // A copy of the installer whose file name says "Lite" or "Portable" is the
+    // no-install edition: it runs right away instead of offering to install.
+    // The program's own name at the start of the file name does not count.
+    let zy_packer = std::env::var(PORTABLE_APPNAME_RUNTIME_ENV_KEY)
+        .unwrap_or_default()
+        .to_lowercase();
+    let zy_own_name = get_app_name().to_lowercase();
+    let zy_rest = zy_packer.strip_prefix(&zy_own_name).unwrap_or(&zy_packer);
+    if ["_lite", "-lite", " lite", "portable"]
+        .iter()
+        .any(|mark| zy_rest.contains(mark))
+    {
         return false;
     }
     !crate::platform::is_installed() || crate::ui_interface::is_installed_lower_version()
@@ -2141,7 +2184,16 @@ pub fn install_me(_options: String, _path: String, _silent: bool, _debug: bool) 
         // the installation and shows its last page ("done"). The installed program
         // is opened from there, not automatically.
         let zy_finish_page = !_silent && _options.contains("zyfinish");
-        if let Err(err) = crate::platform::windows::install_me(&_options, _path, _silent, _debug) {
+        // ZyDesk: from the setup window, the installation itself is done by a hidden
+        // helper copy of this program that Windows starts with administrator rights.
+        // The permission prompt then names this program (not a command window).
+        // A silent or debug installation is done the original way.
+        let zy_result = if _silent || _debug {
+            crate::platform::windows::install_me(&_options, _path, _silent, _debug)
+        } else {
+            crate::platform::windows::zy_install_via_helper(&_options, &_path)
+        };
+        if let Err(err) = zy_result {
             log::error!("Installation failed: {err:#}");
             if !_silent
                 && !err
@@ -2150,8 +2202,8 @@ pub fn install_me(_options: String, _path: String, _silent: bool, _debug: bool) 
                         err.code() == ::windows::Win32::Foundation::ERROR_CANCELLED.to_hresult()
                     })
             {
-                crate::platform::windows::message_box(&format!(
-                    "{}\n\n{err:#}!",
+                crate::platform::windows::zy_warning_box(&format!(
+                    "{}\n\n{err:#}",
                     crate::lang::translate("Installation failed, please try again.".to_owned())
                 ));
             }
@@ -2172,6 +2224,11 @@ pub fn install_me(_options: String, _path: String, _silent: bool, _debug: bool) 
             }
             // The window could not be told: open the installed program right away.
             crate::platform::windows::zy_launch_installed();
+        } else if !_silent && !_debug {
+            // ZyDesk: installed through the helper for a page without a last step. The
+            // helper does not open the program (it has administrator rights), so it
+            // is opened from here, as the original code did at this point.
+            crate::platform::windows::zy_launch_installed();
         }
         std::process::exit(0);
     });
@@ -2191,7 +2248,235 @@ patch(RS_WIN, "安装：留在“安装完成”那一页时，不自动打开�
 
 patch(RS_WIN, "安装：“立即体验”打开已安装的软件", r"""fn run_after_run_cmds(silent: bool) {
     let (_, _, _, exe) = get_install_info();
-""", r"""/// ZyDesk: open the main window of the installed program, and come back once that
+""", r"""fn zy_hex(text: &str) -> String {
+    text.bytes().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn zy_unhex(hex: &str) -> Option<String> {
+    if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// ZyDesk: set when this process is the hidden helper of the setup window (see
+/// `zy_install_via_helper`): the process id of the setup window, the install options
+/// and the install path. They come as `--zy-install <pid>,<hex>,<hex>`: the second
+/// argument is made of digits, the letters a to f and commas only, so no path can be
+/// split or changed by the command line's quoting rules.
+pub fn zy_helper_request() -> Option<(u32, String, String)> {
+    let mut args = std::env::args().skip(1);
+    if args.next()? != "--zy-install" {
+        return None;
+    }
+    let rest = args.next()?;
+    if args.next().is_some() {
+        return None;
+    }
+    let mut parts = rest.split(',');
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    let options = zy_unhex(parts.next()?)?;
+    let path = zy_unhex(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((pid, options, path))
+}
+
+/// ZyDesk: install from the setup window. The work is done by a hidden helper copy of
+/// this program that Windows starts with administrator rights, so the permission
+/// prompt shows this program's own name instead of a command window, and it comes at
+/// the moment "Install" is pressed. The setup window itself keeps the ordinary rights
+/// of the logged-in user, and so do the tray icon and the program it opens afterwards.
+///
+/// A declined permission prompt comes back as the same error as before, so the
+/// caller's handling of it is unchanged.
+pub fn zy_install_via_helper(options: &str, path: &str) -> ResultType<()> {
+    let exe = std::env::current_exe()?;
+    let parameters = format!(
+        "--zy-install {},{},{}",
+        std::process::id(),
+        zy_hex(options),
+        zy_hex(path.trim_end_matches('\\'))
+    );
+    let process = installer_shell::launch_elevated(&exe, &parameters, false)?;
+    let exit_code = process.wait()?;
+    if exit_code != 0 {
+        bail!(
+            "{} {}",
+            crate::lang::translate("Error code".to_owned()),
+            exit_code
+        );
+    }
+    // The tray icon, with the rights of the logged-in user (the helper leaves it to us).
+    let (_, _, _, installed_exe) = get_install_info();
+    allow_err!(std::process::Command::new(&installed_exe)
+        .arg("--tray")
+        .env_remove(PORTABLE_APPNAME_RUNTIME_ENV_KEY)
+        .spawn());
+    Ok(())
+}
+
+/// ZyDesk: the hidden helper itself. Installs with the options and path it was given
+/// and reports the result as its exit code: 0 done, 1 failed, 2 bad arguments.
+pub fn zy_install_helper_main() -> i32 {
+    let Some((_, options, path)) = zy_helper_request() else {
+        log::error!("The setup helper was started with unusable arguments");
+        return 2;
+    };
+    match install_me(&options, path.clone(), true, false) {
+        Ok(_) => {
+            zy_localize_uninstall_shortcuts(&path);
+            0
+        }
+        Err(err) => {
+            log::error!("Installation failed: {err:#}");
+            1
+        }
+    }
+}
+
+/// ZyDesk: the two "Uninstall <name>" shortcuts (in the Start menu folder and in the
+/// install folder) get a name in the language of the interface, for example
+/// "卸载 <name>". Uninstalling removes both folders, whatever the files are called.
+fn zy_localize_uninstall_shortcuts(path: &str) {
+    let app_name = crate::get_app_name();
+    let label = crate::lang::translate("Uninstall".to_owned());
+    if label.is_empty()
+        || label == "Uninstall"
+        || label.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+    {
+        return;
+    }
+    let (_, default_path, _, _) = get_default_install_info();
+    let install_dir = if path.is_empty() {
+        default_path
+    } else {
+        path.trim_end_matches('\\').to_owned()
+    };
+    let mut dirs = vec![PathBuf::from(install_dir)];
+    if let Some(program_data) = std::env::var_os("ProgramData") {
+        dirs.push(
+            PathBuf::from(program_data)
+                .join("Microsoft\\Windows\\Start Menu\\Programs")
+                .join(&app_name),
+        );
+    }
+    for dir in dirs {
+        let from = dir.join(format!("Uninstall {app_name}.lnk"));
+        if !from.is_file() {
+            continue;
+        }
+        let to = dir.join(format!("{label} {app_name}.lnk"));
+        if let Err(err) = fs::rename(&from, &to) {
+            log::warn!("Failed to rename {}: {}", from.display(), err);
+        }
+    }
+}
+
+/// ZyDesk: a warning box of this program's own: its name as the title, in front of
+/// the other windows, and exactly the text it is given.
+pub fn zy_warning_box(text: &str) {
+    let text = wide_string(text);
+    let caption = wide_string(&crate::get_app_name());
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+        );
+    }
+}
+
+/// ZyDesk: `--uninstall` the way people meet it (the Start menu, "Apps" in the Windows
+/// settings): ask first, then let Windows ask for permission for this program itself
+/// instead of for a command window. Returns true when this process should go on and
+/// uninstall; false when there is nothing more to do here (the answer was no, or a
+/// copy with administrator rights has taken over).
+///
+/// `--zy-yes` after `--uninstall` skips the question (the copy with administrator
+/// rights is started that way; scripts can use it too).
+pub fn zy_uninstall_prelude(args: &[String]) -> bool {
+    if !args.iter().any(|arg| arg == "--zy-yes") {
+        let text = wide_string(&format!(
+            "{}\n\n{}",
+            crate::lang::translate("Are you sure you want to uninstall RustDesk?".to_owned()),
+            crate::lang::translate(
+                "After uninstalling, other devices can no longer control this device remotely."
+                    .to_owned()
+            ),
+        ));
+        let caption = wide_string(&crate::get_app_name());
+        let answer = unsafe {
+            MessageBoxW(
+                null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
+            )
+        };
+        if answer != IDYES {
+            return false;
+        }
+    }
+    if is_elevated(None).unwrap_or(false) {
+        return true;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return true;
+    };
+    match installer_shell::launch_elevated(&exe, "--uninstall --zy-yes", false) {
+        // The copy with administrator rights does the work.
+        Ok(_) => false,
+        Err(err) => {
+            let declined = err
+                .downcast_ref::<::windows::core::Error>()
+                .is_some_and(|err| {
+                    err.code() == ::windows::Win32::Foundation::ERROR_CANCELLED.to_hresult()
+                });
+            if declined {
+                log::info!("The permission prompt was declined; nothing is uninstalled");
+                return false;
+            }
+            // Could not be started that way: uninstall the original way.
+            log::warn!("Failed to restart with administrator rights: {err:#}");
+            true
+        }
+    }
+}
+
+/// ZyDesk: the command that removes the folder into which the downloaded single-file
+/// exe unpacked itself (%LOCALAPPDATA%\<name in lower case>), for the end of the
+/// uninstall script. Empty unless that folder is clearly the unpacker's own: it holds
+/// the program and the unpacker's list of files, and this process does not run from it.
+fn zy_remove_unpack_dir_cmd() -> String {
+    let app_name = crate::get_app_name();
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return String::new();
+    };
+    let dir = PathBuf::from(base).join(app_name.to_lowercase());
+    if !dir.join(format!("{app_name}.exe")).is_file() || !dir.join("meta.toml").is_file() {
+        return String::new();
+    }
+    match std::env::current_exe() {
+        Ok(exe) if !exe.starts_with(&dir) => {}
+        _ => return String::new(),
+    }
+    let Some(dir) = dir.to_str() else {
+        return String::new();
+    };
+    if validate_install_value(dir).is_err() {
+        return String::new();
+    }
+    format!("\n    if exist \"{dir}\" rd /s /q \"{dir}\"\n")
+}
+
+/// ZyDesk: open the main window of the installed program, and come back once that
 /// window is there. Used by the "Launch now" button on the last page of the setup
 /// window, which closes right afterwards.
 pub fn zy_launch_installed() {
@@ -2288,6 +2573,136 @@ patch(RS_MAIN, "已装了同一版或更新的版本时，双击下载的 exe �
             }
         }
     }
+""")
+
+# ---------------------------------------------------------------- 9d. 面向客户的开关（版本 7）
+#
+# 官方软件自带一套“内置开关”（定制版用一份签了名的配置文件打开它们）。这里在程序启动时
+# 直接把需要的几个打开，效果和官方的定制版完全一样，走的也是官方自己的判断代码：
+#   disable-account / disable-ab     不显示登录、账号页、“我的设备”、“可访问的设备”
+#   hide-server-settings / hide-websocket-settings   设置 -> 网络 里不显示服务器和 WebSocket
+patch(RS_COMMON, "面向客户的开关：程序启动时打开内置开关", r"""pub fn load_custom_client() {
+    #[cfg(debug_assertions)]
+""", r"""/// ZyDesk: switches of the customer build, chosen when it is compiled.
+pub(crate) const ZY_HIDE_ACCOUNT: bool = __ZY_HIDE_ACCOUNT__;
+pub(crate) const ZY_LOCK_SERVER: bool = __ZY_LOCK_SERVER__;
+
+/// ZyDesk: turns on the original program's own built-in switches for this build
+/// (a custom client normally gets them from a signed configuration file).
+fn zy_builtin_settings() {
+    if ZY_HIDE_ACCOUNT {
+        // There is no account service yet: no sign-in, no address book, no groups.
+        let mut hard = config::HARD_SETTINGS.write().unwrap();
+        hard.insert("disable-account".to_owned(), "Y".to_owned());
+        hard.insert("disable-ab".to_owned(), "Y".to_owned());
+    }
+    if ZY_LOCK_SERVER {
+        // The server is built in: its settings are not shown.
+        let mut builtin = config::BUILTIN_SETTINGS.write().unwrap();
+        builtin.insert("hide-server-settings".to_owned(), "Y".to_owned());
+        builtin.insert("hide-websocket-settings".to_owned(), "Y".to_owned());
+    }
+}
+
+pub fn load_custom_client() {
+    zy_builtin_settings();
+    #[cfg(debug_assertions)]
+""")
+
+
+# ---------------------------------------------------------------- 9e. 安装和卸载时的权限确认（版本 7）
+#
+# 官方的做法：安装界面（普通权限）写好一份命令脚本，请系统用管理员权限启动“命令处理程序”
+# 去执行它，所以权限确认框里显示的是“Windows 命令处理程序”。
+# 现在：安装界面请系统用管理员权限启动本软件自己的一个不带窗口的“助手”进程，
+# 助手再去执行那份脚本（它已经有管理员权限，不会再问第二次）。脚本的生成、保护和执行
+# 仍然全部是官方原来的代码，这里只是换了“由谁去请求管理员权限”。
+# 安装脚本会关掉所有同名进程（旧版本的窗口、图标等），官方只留下执行安装的那一个；
+# 现在安装界面和助手是两个进程，所以两个都要留下。
+patch(RS_WIN, "安装：关掉旧进程时，把安装界面也留下", r"""    let filter = if kill_self {
+        "".to_string()
+    } else {
+        format!(" /FI \"PID ne {}\"", get_current_pid())
+    };
+""", r"""    let filter = if kill_self {
+        "".to_string()
+    } else {
+        // ZyDesk: when this is the setup helper, the setup window that started it is
+        // spared as well (both are processes of this program).
+        match zy_helper_request() {
+            Some((setup_window_pid, _, _)) => format!(
+                " /FI \"PID ne {}\" /FI \"PID ne {}\"",
+                get_current_pid(),
+                setup_window_pid
+            ),
+            None => format!(" /FI \"PID ne {}\"", get_current_pid()),
+        }
+    };
+""")
+
+patch(RS_WIN, "卸载：不显示命令行窗口，顺带删掉安装包解压出来的文件夹", r"""    run_cmds(get_uninstall(kill_self, true)?, true, "uninstall")
+}
+""", r"""    // ZyDesk: no console window while uninstalling, and the folder that the
+    // downloaded installer unpacked itself into is removed as well.
+    let mut zy_cmds = get_uninstall(kill_self, true)?;
+    zy_cmds.push_str(&zy_remove_unpack_dir_cmd());
+    run_cmds(zy_cmds, false, "uninstall")
+}
+""")
+
+patch(RS_WIN, "服务器已内置时，文件名里写的服务器不算数", r"""pub fn get_license_from_exe_name() -> ResultType<CustomServer> {
+    let mut exe = std::env::current_exe()?.to_str().unwrap_or("").to_owned();
+""", r"""pub fn get_license_from_exe_name() -> ResultType<CustomServer> {
+    // ZyDesk: with the server built in, a renamed copy of the installer must not be
+    // able to point the program at some other server.
+    if crate::common::ZY_LOCK_SERVER {
+        bail!("The server is built in");
+    }
+    let mut exe = std::env::current_exe()?.to_str().unwrap_or("").to_owned();
+""")
+
+patch(RS_WIN, "临时文件夹里用过的更新安装包也清掉", r"""                if (file_name.starts_with("rustdesk-")
+                    && (file_name.ends_with(".msi") || file_name.ends_with(".exe")))
+""", r"""                // ZyDesk: our own update downloads are named after the program.
+                let zy_own = file_name
+                    .to_lowercase()
+                    .starts_with(&format!("{}-", crate::get_app_name().to_lowercase()));
+                if ((file_name.starts_with("rustdesk-") || zy_own)
+                    && (file_name.ends_with(".msi") || file_name.ends_with(".exe")))
+""")
+
+patch(RS_MAIN, "安装助手；卸载前先确认", r"""            if args[0] == "--uninstall" {
+                if let Err(err) = platform::uninstall_me(true) {
+                    log::error!("Failed to uninstall: {}", err);
+                }
+                return None;
+            } else if args[0] == "--update" {
+""", r"""            // ZyDesk: the hidden helper of the setup window (it has administrator
+            // rights). Its exit code tells the setup window how it went.
+            if args[0] == "--zy-install" {
+                std::process::exit(crate::platform::windows::zy_install_helper_main());
+            }
+            if args[0] == "--uninstall" {
+                // ZyDesk: ask first; Windows then asks for permission for this program
+                // itself, and nothing is shown while it uninstalls.
+                if crate::platform::windows::zy_uninstall_prelude(&args) {
+                    if let Err(err) = platform::uninstall_me(true) {
+                        log::error!("Failed to uninstall: {}", err);
+                    }
+                }
+                return None;
+            } else if args[0] == "--update" {
+""")
+
+# ---------------------------------------------------------------- 9f. 双击安装包后最先出现的小窗（版本 7）
+#
+# 下载的那个 exe 在解压自己的时候会显示一个小窗：官方是紫灰色底、一个转圈、英文“Loading...”。
+# 底色和边框是代码里的两个数，文字是一张 96x32 的小图片（下面 BINARY 那一段换掉它）。
+patch(PK_UI, "启动小窗：换成青绿色", r"""const BG_COLOR: [u8; 3] = [90, 90, 120];
+const BORDER_COLOR: [u8; 3] = [40, 40, 40];
+""", r"""// ZyDesk: the brand colour instead of the original purple-grey.
+const BG_COLOR: [u8; 3] = [8, 122, 114];
+const BORDER_COLOR: [u8; 3] = [6, 92, 86];
 """)
 
 patch(PK_READER, "解压：写文件要报告成没成功", r"""    pub fn write_to_file(&self, prefix: &Path) {
@@ -2940,6 +3355,16 @@ patch(MAIN, "安装界面：窗口小一些", r"""      getHiddenTitleBarWindowO
 """, r"""      getHiddenTitleBarWindowOptions(size: Size(640, 560), center: true);
 """)
 
+# 协议在安装窗口里直接显示，要读随软件带的两个文本文件，所以多引入一个系统库
+patch(INSTALL, "安装界面：读协议文件要用到的库", r"""import 'dart:convert';
+
+import 'package:file_picker/file_picker.dart';
+""", r"""import 'dart:convert';
+import 'dart:io' as zyio;
+
+import 'package:file_picker/file_picker.dart';
+""")
+
 patch(INSTALL, "安装界面：不需要最大化按钮", r"""            body: DesktopTab(controller: tabController)),
 """, r"""            body: DesktopTab(controller: tabController, showMaximize: false)),
 """)
@@ -3186,6 +3611,57 @@ patch(INSTALL, "安装界面：新的布局（三步）", r"""  @override
     ];
   }
 
+  /// ZyDesk: the license agreement, shown inside the setup window. The text is
+  /// the two files that travel with the program: NOTICE.txt (what this software
+  /// is based on and where its source code is) and LICENSE.txt (the full license).
+  Future<void> _zyShowLicense() async {
+    final List<String> zyParts = [];
+    try {
+      final String zyDir = dirname(zyio.Platform.resolvedExecutable);
+      for (final String zyName in const ['NOTICE.txt', 'LICENSE.txt']) {
+        final zyio.File zyFile = zyio.File(join(zyDir, zyName));
+        if (zyFile.existsSync()) {
+          String zyPart = zyFile.readAsStringSync();
+          // Notepad-friendly files start with a byte order mark.
+          if (zyPart.startsWith('\uFEFF')) {
+            zyPart = zyPart.substring(1);
+          }
+          zyParts.add(zyPart.replaceAll('\r\n', '\n').trim());
+        }
+      }
+    } catch (e) {
+      debugPrint('Failed to read the license files: $e');
+    }
+    if (zyParts.isEmpty) {
+      // The files are not there (a development build): the short notice.
+      zyParts.add(
+          '$appName ${translate('is based on the open-source software')} RustDesk ${translate('with modifications.')}\n'
+          '${translate('This software is released under the GNU AGPL-3.0 license, with no warranty. You may redistribute it under the terms of that license.')}\n'
+          'https://www.gnu.org/licenses/agpl-3.0.html');
+    }
+    if (!mounted) return;
+    await showDialog<void>(
+      context: this.context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(translate('License Agreement')),
+        content: SizedBox(
+          width: 560,
+          height: 340,
+          child: SingleChildScrollView(
+            child: SelectableText(
+              zyParts.join('\n\n----------------------------------------\n\n'),
+              style: const TextStyle(fontSize: 12, height: 1.4),
+            ),
+          ),
+        ),
+        actions: [
+          dialogButton('OK',
+              onPressed: () => Navigator.of(dialogContext).pop()),
+        ],
+      ),
+    );
+  }
+
   /// Step 1: where to install, the shortcuts, and the main button.
   Widget _zyChoosePage(BuildContext context) {
     final String zyAction = zyWasInstalled
@@ -3198,7 +3674,6 @@ patch(INSTALL, "安装界面：新的布局（三步）", r"""  @override
         : 'Secure and smooth remote control';
     final TextStyle zySmall = _zySmallStyle(context);
     final Color zyAccent = MyTheme.zyAccent(context);
-    const String zyLicenseUrl = 'https://www.gnu.org/licenses/agpl-3.0.html';
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.center,
@@ -3276,13 +3751,10 @@ patch(INSTALL, "安装界面：新的布局（三步）", r"""  @override
             Text(translate('I have read and agree to the'), style: zySmall),
             InkWell(
               hoverColor: Colors.transparent,
-              onTap: () => launchUrlString(zyLicenseUrl),
-              child: Tooltip(
-                message: zyLicenseUrl,
-                child: Text(
-                  translate('Software License Agreement'),
-                  style: TextStyle(fontSize: 13, color: zyAccent),
-                ),
+              onTap: _zyShowLicense,
+              child: Text(
+                translate('Software License Agreement'),
+                style: TextStyle(fontSize: 13, color: zyAccent),
               ),
             ),
           ],
@@ -3300,7 +3772,7 @@ patch(INSTALL, "安装界面：新的布局（三步）", r"""  @override
     );
   }
 
-  /// Step 2: installing. Nothing to click; Windows asks for permission first.
+  /// Step 2: installing. Nothing to click here.
   Widget _zyInstallingPage(BuildContext context) {
     final TextStyle zySmall = _zySmallStyle(context);
     return Column(
@@ -3318,12 +3790,6 @@ patch(INSTALL, "安装界面：新的布局（三步）", r"""  @override
           child: LinearProgressIndicator(),
         ),
         const SizedBox(height: 16),
-        Text(
-          translate('If Windows asks for permission, choose Yes.'),
-          textAlign: TextAlign.center,
-          style: zySmall,
-        ),
-        const SizedBox(height: 6),
         SelectionArea(
           child: Text(
             '${translate('Installation Path')}: ${controller.text}',
@@ -3423,6 +3889,18 @@ patch(RUNNER, "安装界面：窗口名字用中文", r"""    window_title = app
 """, r"""    window_title = app_name + L" \u5b89\u88c5\u7a0b\u5e8f";
 """)
 
+# --- 设置 -> 网络：服务器已内置时，连同下面两个高级开关一起不显示
+# （“禁用 UDP”需要服务器端的一个功能，自己搭的这种服务器没有，开了也不起作用）
+patch(SETTING, "设置：服务器已内置时不显示两个网络高级开关", r"""              if (!isWeb)
+                futureBuilder(
+                  future: bind.mainIsUsingPublicServer(),
+""", r"""              // ZyDesk: not offered when the server settings are hidden (the
+              // server is built in).
+              if (!isWeb && !hideServer)
+                futureBuilder(
+                  future: bind.mainIsUsingPublicServer(),
+""")
+
 # --- 设备列表为空时的图标（官方是一个哭脸）
 patch(PEERSVIEW, "空列表：换成中性的图标", r"""                  Icons.sentiment_very_dissatisfied_rounded,
 """, r"""                  Icons.devices_other,
@@ -3494,13 +3972,18 @@ CN_NEW = [
     ("Updating, please wait...", "正在更新，请稍候..."),
     ("I have read and agree to the", "我已阅读并同意"),
     ("Software License Agreement", "《软件许可协议》"),
-    ("If Windows asks for permission, choose Yes.", "如果系统弹出权限确认，请选择“是”"),
     ("Installation complete", "安装完成"),
     ("Update complete", "更新完成"),
     ("is now installed on this device.", "已安装到本设备"),
     ("Open install location", "打开安装位置"),
     ("Launch now", "立即体验"),
     ("Installation failed, please try again.", "安装未能完成，请重试。"),
+    ("License Agreement", "软件许可协议"),
+    ("Error code", "错误代码"),
+    ("Uninstall", "卸载"),
+    ("Are you sure you want to uninstall RustDesk?", "确定要卸载 RustDesk 吗？"),
+    ("After uninstalling, other devices can no longer control this device remotely.", "卸载后，其他设备将无法远程控制本设备。"),
+    ("2FA", "双重认证"),
 ]
 
 # 官方已有的中文说法，换成行业里通用的叫法：（英文原文，官方的中文，新的中文）
@@ -3510,7 +3993,7 @@ CN_CHANGE = [
     ("Service is not running", "服务未运行", "远程服务已暂停，本设备暂不可被远程控制"),
     ("Start service", "启动服务", "立即恢复"),
     ("Service is running", "服务正在运行", "正在后台运行"),
-    ("install_tip", "你正在运行未安装版本，由于 UAC 限制，作为被控端，会在某些情况下无法控制鼠标键盘，或者录制屏幕，请点击下面的按钮将 RustDesk 安装到系统，从而规避上述问题。", "当前为免安装运行：关闭窗口即退出；受系统权限（UAC）限制，被控时可能无法操作部分窗口。建议安装后使用。"),
+    ("install_tip", "你正在运行未安装版本，由于 UAC 限制，作为被控端，会在某些情况下无法控制鼠标键盘，或者录制屏幕，请点击下面的按钮将 RustDesk 安装到系统，从而规避上述问题。", "当前为免安装运行：关闭窗口即退出，被控时可能无法操作需要管理员权限的窗口。建议安装后使用。"),
     ("install_daemon_tip", "为了开机启动，请安装系统服务。", "后台服务未安装，开机后将无法被远程控制，请点击下方按钮安装。"),
     ("Your installation is lower version.", "你安装的版本比当前运行的低。", "本设备已安装的版本较旧，建议更新。"),
     ("Click to upgrade", "点击这里升级", "立即更新"),
@@ -3610,7 +4093,7 @@ CN_CHANGE = [
     ("Adjust Window", "调节窗口", "调整窗口"),
     ("Chat", "聊天消息", "聊天"),
     ("Write a message", "输入聊天消息", "请输入消息"),
-    ("elevated_foreground_window_tip", "远端桌面的当前窗口需要更高的权限才能操作, 暂时无法使用鼠标键盘, 可以请求对方最小化当前窗口, 或者在连接管理窗口点击提升。为避免这个问题，建议在远端设备上安装本软件。", "远程设备当前窗口需要更高权限，暂时无法操作键盘和鼠标。可请对方将该窗口最小化，或在连接管理窗口中点击“提权”。建议在远程设备上安装本软件，以避免此问题。"),
+    ("elevated_foreground_window_tip", "远端桌面的当前窗口需要更高的权限才能操作, 暂时无法使用鼠标键盘, 可以请求对方最小化当前窗口, 或者在连接管理窗口点击提升。为避免这个问题，建议在远端设备上安装本软件。", "远程设备当前窗口需要管理员权限，暂时无法操作键盘和鼠标。可请对方将该窗口最小化，或在连接管理窗口中点击“提升权限”。建议在远程设备上安装本软件，以避免此问题。"),
     ("request_elevation_tip", "如果对面有人, 也可以请求提升权限。", "如果对方设备旁有人，也可以请求对方提升权限。"),
     ("Choose this if the remote account is administrator", "当对面电脑是管理员账号时选择该选项", "对方设备当前登录的是管理员账号时选择此项"),
     ("Supported only in the installed version.", "仅在以安装版本受支持。", "仅安装版支持此功能。"),
@@ -3656,6 +4139,47 @@ CN_CHANGE = [
     ("No transfers in progress", "无进行中的传输", "暂无传输任务"),
     ("Do this for all conflicts", "应用于其它冲突", "对所有冲突执行此操作"),
     ("This is irreversible!", "此操作不可逆！", "此操作无法撤销！"),
+    ("Elevate", "提权", "提升权限"),
+    ("Elevation Error", "提权失败", "提升权限失败"),
+    ("Request Elevation", "请求提权", "请求提升权限"),
+    ("Elevate successfully", "提权成功", "提升权限成功"),
+    ("Accept and Elevate", "接受并提权", "接受并提升权限"),
+    ("accept_and_elevate_btn_tooltip", "接受连接并提升 UAC 权限", "接受连接并提升权限"),
+    ("Please wait for confirmation of UAC...", "请等待对方确认 UAC...", "请等待对方在系统的权限确认窗口中确认..."),
+    ("still_click_uac_tip", "依然需要被控端用户在运行 RustDesk 的 UAC 窗口点击确认。", "仍需对方在系统弹出的权限确认窗口中点击确认。"),
+    ("wait_accept_uac_tip", "请等待远端用户确认 UAC 对话框。", "请等待对方在系统的权限确认窗口中确认。"),
+    ("Ask the remote user for authentication", "请求远端用户授权", "请求对方授权"),
+    ("Transmit the username and password of administrator", "发送管理员账号的用户名密码", "输入管理员账号的用户名和密码"),
+    ("Enable TCP hole punching", "启用 TCP 打洞", "启用 TCP 直连"),
+    ("Enable UDP hole punching", "启用 UDP 打洞", "启用 UDP 直连"),
+    ("Enable IPv6 P2P connection", "启用 IPv6 P2P 连接", "启用 IPv6 直连"),
+    ("Enable WebRTC P2P connection", "启用 WebRTC P2P 连接", "启用 WebRTC 直连"),
+    ("Too short, at least 6 characters.", "太短了，至少 6 个字符", "密码长度不能少于 6 位"),
+    ("Empty Username", "空用户名", "请输入用户名"),
+    ("Empty Password", "空密码", "请输入密码"),
+    ("This file exists, skip or overwrite this file?", "这个文件/文件夹已存在，跳过/覆盖？", "该文件或文件夹已存在，请选择跳过或覆盖"),
+    ("Closed manually by web console", "被 web 控制台手动关闭", "连接已被管理员断开"),
+    ("Refresh random password", "刷新随机密码", "刷新临时密码"),
+    ("Set your own password", "设置密码", "设置安全密码"),
+    ("Stop service", "停止服务", "暂停远程服务"),
+    ("Enable service", "允许服务", "开启远程服务"),
+    ("Your Desktop", "你的桌面", "本设备"),
+    ("desk_tip", "你的桌面可以通过下面的 ID 和密码访问。", "其他设备可通过下方的设备代码和密码远程控制本设备。"),
+    ("id_whitelist_caveat_tip", "ID 由对端客户端上报，白名单用于减少暴露面，不能替代密码或 2FA", "设备代码由对方客户端上报，白名单仅用于减少暴露面，不能替代密码或双重认证"),
+    ("Your Device", "你的设备", "您的设备"),
+    ("Please confirm if you want to share your desktop?", "请确认是否要让对方访问你的桌面？", "请确认是否允许对方访问您的桌面？"),
+    ("android_new_connection_tip", "收到新的连接控制请求，对方想要控制你当前的设备。", "收到新的连接控制请求，对方想要控制您当前的设备。"),
+    ("wayland_experiment_tip", "Wayland 支持处于实验阶段，如果你需要使用无人值守访问，请使用 X11。", "Wayland 支持处于实验阶段，如果您需要使用无人值守访问，请使用 X11。"),
+    ("software_render_tip", "如果你使用英伟达显卡, 并且远程窗口在会话建立后会立刻关闭, 那么安装 nouveau 驱动并且选择使用软件渲染可能会有帮助。重启软件后生效。", "如果您使用英伟达显卡，并且远程窗口在会话建立后立刻关闭，安装 nouveau 驱动并选择使用软件渲染可能会有帮助。重启软件后生效。"),
+    ("scam_title", "你可能被骗了！", "您可能被骗了！"),
+    ("scam_text1", "如果你正在和素不相识的人通话，而对方要求你使用 RustDesk 启动服务，请勿继续操作并立刻挂断电话。", "如果您正在和素不相识的人通话，而对方要求您使用 RustDesk 启动服务，请勿继续操作并立刻挂断电话。"),
+    ("wayland-keyboard-input-consent-tip", "你在这台远程电脑上输入的内容（包括密码）可能被远程电脑上的其他程序读取。", "您在这台远程电脑上输入的内容（包括密码）可能被远程电脑上的其他程序读取。"),
+    ("setup_server_tip", "如果需要更快连接速度，你可以选择自建服务器", "如果需要更快连接速度，您可以选择自建服务器"),
+    ("Installation Successful!", "安装成功!", "安装成功"),
+    ("Installation failed!", "安装失败!", "安装失败"),
+    ("server-oss-not-support-tip", "注意：RustDesk 开源服务器 (OSS server) 不包含此功能。", "注意：开源版服务器不支持此功能。"),
+    ("Email verification code must be 6 characters.", "Email 验证码必须是 6 个字符。", "邮箱验证码必须是 6 位。"),
+    ("idd_not_support_under_win10_2004_tip", "不支持 Indirect display driver 。需要 Windows 10 版本 2004 及更高的版本。", "当前系统不支持虚拟显示器，需要 Windows 10 2004 或更高版本。"),
 ]
 
 # 官方的中文里带引号、花括号或换行符号的词条，上面那种写法表达不了，这里整行替换：
@@ -3671,6 +4195,51 @@ CN_RAW = [
      r'''        ("update-failed-check-msi-tip", "无法确认安装方式。请点击“下载”前往下载页，手动下载安装。"),'''),
     (r'''        ("relay_hint_tip", "可能无法直连，可以尝试中继连接。\n另外，如果想直接使用中继连接，可以在 ID 后面添加/r，如果最近访问里存在该卡片，也可以在卡片选项里选择强制走中继连接。"),''',
      r'''        ("relay_hint_tip", "可能无法直连，可以尝试中继连接。\n如需始终使用中继连接，可在设备代码后面加上 /r；该设备已在“最近连接”里时，也可在它的菜单中选择“始终使用中继连接”。"),'''),
+    (r'''        ("Install {} Printer", "安装 {} 打印机"),''',
+     r'''        ("Install {} Printer", "安装 {} 虚拟打印机（用于远程打印）"),'''),
+    (r'''        ("config_acc", "为了能够远程控制你的桌面, 请给予 RustDesk \"辅助功能\" 权限。"),''',
+     r'''        ("config_acc", "为了能够远程控制您的桌面，请给予 RustDesk \"辅助功能\" 权限。"),'''),
+    (r'''        ("config_screen", "为了能够远程访问你的桌面, 请给予 RustDesk \"屏幕录制\" 权限。"),''',
+     r'''        ("config_screen", "为了能够远程访问您的桌面，请给予 RustDesk \"屏幕录制\" 权限。"),'''),
+    (r'''        ("config_input", "为了能够通过键盘控制远程桌面, 请给予 RustDesk \"输入监控\" 权限。"),''',
+     r'''        ("config_input", "为了能够通过键盘控制远程桌面，请给予 RustDesk \"输入监控\" 权限。"),'''),
+    (r'''        ("android_input_permission_tip1", "为了让远程设备通过鼠标或触屏控制您的安卓设备，你需要允许 RustDesk 使用\"无障碍\"服务。"),''',
+     r'''        ("android_input_permission_tip1", "为了让远程设备通过鼠标或触屏控制您的安卓设备，您需要允许 RustDesk 使用\"无障碍\"服务。"),'''),
+]
+
+# ---------------------------------------------------------------- 10b. 整个换掉的图片文件
+#
+# （文件，说明，官方那份的 SHA-256，新文件的内容）。官方那份对不上就报错停下。
+# 启动小窗里的文字：同样是 96x32，青绿色底上白色的“正在加载...”（用思源黑体画的）。
+BINARY = [
+    (PK_LABEL, "启动小窗：文字换成“正在加载...”",
+     "fd359b0f3af18dc810d81aae036358c9b6c80b9d7a74612524c89c27ed5ce9b5",
+     """
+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
+NPkoAAAAAElFTkSuQmCC
+"""),
 ]
 
 CN_ANCHOR = "    ].iter().cloned().collect();\n"
@@ -3726,10 +4295,19 @@ def main():
     about_oss = (os.environ.get("ZY_ABOUT_OSS") or "1").strip()
     if about_oss not in ("0", "1"):
         fail(f"ZY_ABOUT_OSS 只能是 1（显示）或 0（不显示），现在是：{about_oss}")
+    # 面向客户的两个开关。没给就用括号里的默认值
+    hide_account = (os.environ.get("ZY_HIDE_ACCOUNT") or "1").strip()
+    if hide_account not in ("0", "1"):
+        fail(f"ZY_HIDE_ACCOUNT 只能是 1（不显示账号相关入口，默认）或 0（显示），现在是：{hide_account}")
+    lock_server = (os.environ.get("ZY_LOCK_SERVER") or "0").strip()
+    if lock_server not in ("0", "1"):
+        fail(f"ZY_LOCK_SERVER 只能是 1（不显示服务器设置）或 0（显示，默认），现在是：{lock_server}")
     values = {
         "__ZY_SOURCE_URL__": source_url,
         "__ZY_VERSION__": version,
         "__ZY_ABOUT_OSS__": "true" if about_oss == "1" else "false",
+        "__ZY_HIDE_ACCOUNT__": "true" if hide_account == "1" else "false",
+        "__ZY_LOCK_SERVER__": "true" if lock_server == "1" else "false",
         "__ZY_UPDATE_ENABLED__": "true" if update_enabled else "false",
         "__ZY_PUBKEY_BYTES__": ", ".join(str(b) for b in key_bytes),
     }
@@ -3781,10 +4359,33 @@ def main():
     if leftover:
         fail(f"脚本内部错误：还有没填上的占位符 {leftover}")
 
+    # 整个换掉的图片文件：先核对官方那份是不是预期的那一个，全部核对完才动手
+    binaries = []
+    for path, what, old_sha256, new_b64 in BINARY:
+        full = os.path.join(ROOT, path)
+        if not os.path.isfile(full):
+            fail(f"{path}: 找不到这个文件")
+        with open(full, "rb") as f:
+            got = hashlib.sha256(f.read()).hexdigest()
+        if got != old_sha256:
+            fail(f"{path}: “{what}”这一处，官方的文件和预期的不一样"
+                 "（官方换过这张图，或者这个脚本已经运行过一次；脚本需要更新）")
+        try:
+            data = base64.b64decode("".join(new_b64.split()), validate=True)
+        except ValueError:
+            fail(f"脚本内部错误：{path} 的新内容读不出来")
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            fail(f"脚本内部错误：{path} 的新内容不是 PNG 图片")
+        binaries.append((full, data))
+        print(f"{path}: {what}")
+
     for path, (text, crlf) in files.items():
         write(path, text, crlf)
+    for full, data in binaries:
+        with open(full, "wb") as f:
+            f.write(data)
     print(f"改动完成（脚本版本 {UI_VERSION}，软件版本 {version}，自动升级{'已启用' if update_enabled else '未启用'}）："
-          f"{len(PATCHES)} 处代码，共 {len(files)} 个文件")
+          f"{len(PATCHES)} 处代码，共 {len(files)} 个文件，另有 {len(binaries)} 个图片文件")
 
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
@@ -3792,7 +4393,9 @@ def main():
             f.write(f"- 改动脚本版本：{UI_VERSION}（改了 {len(PATCHES)} 处代码、{len(CN_CHANGE) + len(CN_RAW) + len(CN_NEW)} 条中文文字）\n")
             f.write(f"- 软件版本号：`{version}`\n")
             f.write("- 自动升级：" + ("已启用（只认你的签名钥匙）\n" if update_enabled else "未启用（仓库里还没有配置签名钥匙 ZYDESK_UPDATE_KEY）\n"))
-            f.write("- “关于”页的“开源软件声明”入口：" + ("显示\n" if about_oss == "1" else "不显示（声明只随安装目录里的文件和安装界面的协议链接提供）\n"))
+            f.write("- “关于”页的“开源软件声明”入口：" + ("显示\n" if about_oss == "1" else "不显示（声明只随安装目录里的文件和安装界面的协议提供）\n"))
+            f.write("- 账号相关的入口（登录、我的设备、可访问的设备）：" + ("不显示\n" if hide_account == "1" else "显示\n"))
+            f.write("- 设置里的服务器地址等选项：" + ("不显示（服务器已内置，改文件名也不能换服务器）\n" if lock_server == "1" else "显示\n"))
 
 
 if __name__ == "__main__":

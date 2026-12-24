@@ -3,13 +3,13 @@
 # 放在仓库的 .github/workflows/ 目录里。用法：
 #   仓库页面 -> Actions -> 左侧选“编译我的 Windows 版” -> Run workflow -> 填名字 -> Run
 #   跑完后在这次运行页面最下面的 Artifacts 里下载：
-#     软件名字.exe（例如 ZyDesk.exe）   安装包。下载下来就是这一个文件，不用解压
+#     软件名字_Setup.exe（例如 ZyDesk_Setup.exe）   安装包。下载下来就是这一个文件，不用解压
 #     server-update-版本号              发布在线更新时传到服务器上的那一包（配置了签名钥匙才有）
 #
 # 这个文件只是把官方 flutter-build.yml 里“Windows x64”那一段单独拿出来，
 # 去掉了签名、MSI 和其他平台，并在编译前加了“应用自定义设置”“改代码”“换图标”几步。
 #
-# 脚本版本 7（2026-12-23）。填了软件名字时，除了改名、内置服务器、换图标，还会：
+# 脚本版本 8（2026-12-23）。填了软件名字时，除了改名、内置服务器、换图标，还会：
 #   - 把默认显示方式改成“适应窗口”
 #   - 运行同一个目录里的 zydesk_ui.py，把软件改成自己的样子
 #     （新的主界面、设备改名、青绿色主色、重做的“关于”页和安装界面、开关不再重开窗口）
@@ -22,13 +22,20 @@
 #     已经装好的软件就会提示更新。没有配置钥匙时，编出来的软件不带自动升级。
 #     这次带不带自动升级，“检查界面代码”那一步一开始就会写在运行页面下方的“开始前的检查”里。
 #   - （版本 6）成品分成两份，不再混在一个压缩包里：
-#     安装包固定叫“软件名字.exe”，不带版本号，下载下来直接就是它；
+#     安装包的名字固定，不带版本号，下载下来直接就是它（版本 8 起叫“软件名字_Setup.exe”）；
 #     带版本号的同一个 exe 和三个升级文件另外打成一包（server-update-版本号），只在发布在线更新时用。
 #   - （版本 7）程序目录里多放两个文件，安装后在安装目录里能看到：
 #     LICENSE.txt（许可证全文）和 NOTICE.txt（开源软件声明：基于哪个开源软件、源代码在哪里）。
 #   - （版本 7）运行时多一个勾选项：“关于”页显不显示“开源软件声明”这个小链接。默认显示。
-#     取消勾选后界面上不再有这个入口，声明只随上面两个文件和安装界面的协议链接提供。
-#     需要配套的 zydesk_ui.py 是版本 6 或更新的。
+#     取消勾选后界面上不再有这个入口，声明只随上面两个文件和安装界面的协议提供。
+#   - （版本 8）安装包改叫“软件名字_Setup.exe”，文件属性里写的是“软件名字 Setup”，
+#     一眼能看出是安装程序。安装好的程序仍然是“软件名字.exe”。
+#     同时在安装包的清单里写明“按普通权限启动”：需要管理员权限的那一步，
+#     由安装界面在点“立即安装”时自己申请，系统的确认窗口上显示的是软件自己的名字。
+#   - （版本 8）运行时多两个勾选项，默认都不勾，适合发给客户的版本：
+#     “显示账号相关入口”    不勾 = 登录、我的设备、可访问的设备这些要账号后台才能用的入口不显示
+#     “显示服务器设置”      不勾 = 内置了服务器时，设置里不显示服务器地址等选项，改文件名也不能换服务器
+#     需要配套的 zydesk_ui.py 是版本 7 或更新的。
 # 不填软件名字时，以上都不做，编出来的就是官方原版。
 # 需要两个文件都在 .github/workflows/ 目录里：my-windows-build.yml 和 zydesk_ui.py。
 # 依据的官方版本：rustdesk/rustdesk 提交 0d0ed8b3ebaffb79f996c24dd583f84fc1c8ce37（1.5.5）。
@@ -65,6 +72,16 @@ on:
         type: boolean
         required: false
         default: true
+      show_account:
+        description: "显示账号相关入口（登录、我的设备、可访问的设备）。账号后台搭好之前不要勾"
+        type: boolean
+        required: false
+        default: false
+      show_server_settings:
+        description: "在设置里显示服务器地址等选项（发给客户的版本不要勾）"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -116,6 +133,11 @@ jobs:
           # 勾选项在这里读到的可能是 true/false，也可能是 "true"/"false"；没有这一项就当作勾上了
           oss = inputs.get("about_oss")
           about_oss = "0" if str(oss).strip().lower() in ("false", "0", "no", "off") else "1"
+          # 下面两个勾选项默认不勾；没有这一项也当作没勾
+          ticked = lambda key: str(inputs.get(key)).strip().lower() in ("true", "1", "yes", "on")
+          hide_account = "0" if ticked("show_account") else "1"
+          # 只有内置了服务器，才谈得上“不让改服务器”
+          lock_server = "1" if (inputs.get("server") or "").strip() and not ticked("show_server_settings") else "0"
 
           # 这一步一开始就把“这次带不带自动升级”写在运行页面下方，不用等编完才知道
           if run == "1":
@@ -142,11 +164,11 @@ jobs:
           if run == "1" and not os.path.isfile(".github/workflows/zydesk_ui.py"):
               print("::error::找不到 .github/workflows/zydesk_ui.py。请把 zydesk_ui.py 也上传到仓库的 .github/workflows/ 目录（和 my-windows-build.yml 放在一起）")
               sys.exit(1)
-          # 两个文件要配套：这一版编译脚本需要版本 6 或更新的 zydesk_ui.py
+          # 两个文件要配套：这一版编译脚本需要版本 7 或更新的 zydesk_ui.py
           if run == "1":
               ui_text = open(".github/workflows/zydesk_ui.py", encoding="utf-8", errors="replace").read()
               v = re.search(r'^UI_VERSION = "([0-9]+)"', ui_text, re.M)
-              if not v or int(v.group(1)) < 6:
+              if not v or int(v.group(1)) < 7:
                   print("::error::仓库里的 zydesk_ui.py 是旧版本，和这个编译脚本不配套。请把新的 zydesk_ui.py 也上传到 .github/workflows/ 目录（覆盖旧的）")
                   sys.exit(1)
           # 许可证全文要随软件一起放进安装目录（编译快结束时才用到）。缺了它不要等编完才报错，这里先查
@@ -160,6 +182,8 @@ jobs:
               f.write(f"run={run}\n")
               f.write(f"flutter={m.group(1)}\n")
               f.write(f"about_oss={about_oss}\n")
+              f.write(f"hide_account={hide_account}\n")
+              f.write(f"lock_server={lock_server}\n")
           print("run =", run, "| flutter =", m.group(1))
           if run == "0":
               print("没有填软件名字：不改界面，所以没有东西要检查。")
@@ -191,6 +215,8 @@ jobs:
           PYTHONUTF8: "1"
           ZY_VERSION: "0.0.1"
           ZY_ABOUT_OSS: ${{ steps.plan.outputs.about_oss }}
+          ZY_HIDE_ACCOUNT: ${{ steps.plan.outputs.hide_account }}
+          ZY_LOCK_SERVER: ${{ steps.plan.outputs.lock_server }}
         run: python3 .github/workflows/zydesk_ui.py
 
       - name: Analyze the changed code
@@ -317,6 +343,7 @@ jobs:
           PYTHONUTF8: "1"
         run: |
           import json, os, pathlib, re, sys
+          import xml.dom.minidom
 
           def fail(msg):
               print(f"::error::{msg}")
@@ -331,6 +358,10 @@ jobs:
           my_version = (inputs.get("version") or "").strip()
           # 勾选项在这里读到的可能是 true/false，也可能是 "true"/"false"；没有这一项就当作勾上了
           about_oss = "0" if str(inputs.get("about_oss")).strip().lower() in ("false", "0", "no", "off") else "1"
+          # 下面两个勾选项默认不勾；没有这一项也当作没勾
+          ticked = lambda key: str(inputs.get(key)).strip().lower() in ("true", "1", "yes", "on")
+          show_account = ticked("show_account")
+          show_server_settings = ticked("show_server_settings")
           version = os.environ["VERSION"]
           for hidden in (server, key):
               if hidden:
@@ -386,11 +417,40 @@ jobs:
               patch(runner_rc, rb'(VALUE "InternalName", ")[^"]*(")', name.lower())
               patch(runner_rc, rb'(VALUE "OriginalFilename", ")[^"]*(")', f"{name}.exe")
               patch(runner_rc, rb'(VALUE "ProductName", ")[^"]*(")', name)
-              # 最外层那个单文件 exe 的属性
-              patch(packer_toml, rb'(\ndescription = ")[^"]*(")', f"{name} Remote Desktop")
+              # 最外层那个单文件 exe 就是安装包：属性里写明它是安装程序
+              patch(packer_toml, rb'(\ndescription = ")[^"]*(")', f"{name} Setup")
               patch(packer_toml, rb'(\nProductName = ")[^"]*(")', name)
-              patch(packer_toml, rb'(\nOriginalFilename = ")[^"]*(")', f"{name}.exe")
-              patch(packer_toml, rb'(\nFileDescription = ")[^"]*(")', f"{name} Remote Desktop")
+              patch(packer_toml, rb'(\nOriginalFilename = ")[^"]*(")', f"{name}_Setup.exe")
+              patch(packer_toml, rb'(\nFileDescription = ")[^"]*(")', f"{name} Setup")
+
+              # 安装包的清单里写明“按普通权限启动”。名字里带 Setup 的程序，如果清单里没有这一项，
+              # Windows 可能把它当成老式安装程序特殊对待（一启动就要管理员权限、关掉后提示
+              # “这个程序可能安装不正确”）。真正需要管理员权限的那一步，由安装界面在点“立即安装”时自己申请。
+              manifest = pathlib.Path("res/manifest.xml")
+              data = manifest.read_bytes() if manifest.is_file() else b""
+              if b"requestedExecutionLevel" in data or data.count(b"</assembly>") != 1 or not data.rstrip().endswith(b"</assembly>"):
+                  fail("res/manifest.xml: 找不到这个文件，或者和预期的不一样（官方代码有变化，编译脚本需要更新）")
+              eol = b"\r\n" if b"\r\n" in data else b"\n"
+              block = eol.join([
+                  b'  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">',
+                  b'    <security>',
+                  b'      <requestedPrivileges>',
+                  b'        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>',
+                  b'      </requestedPrivileges>',
+                  b'    </security>',
+                  b'  </trustInfo>',
+                  b'',
+              ])
+              data = data.replace(b"</assembly>", block + b"</assembly>")
+              try:
+                  doc = xml.dom.minidom.parseString(data)
+                  levels = doc.getElementsByTagNameNS("urn:schemas-microsoft-com:asm.v3", "requestedExecutionLevel")
+                  if len(levels) != 1 or levels[0].getAttribute("level") != "asInvoker":
+                      raise ValueError("requestedExecutionLevel")
+              except Exception as err:
+                  fail(f"res/manifest.xml: 改完之后的内容不对（{err}）。编译脚本内部错误")
+              manifest.write_bytes(data)
+              print("patched res/manifest.xml: requestedExecutionLevel = asInvoker")
 
               # 默认显示方式改成“适应窗口”（官方桌面版默认是“原始尺寸”，画面比窗口大时要滚动）
               patch(config_rs, rb'(keys::OPTION_VIEW_STYLE => self\.get_string\(key, )"original", vec!\["adaptive"\](\),)', '"adaptive", vec!["original"]')
@@ -403,8 +463,14 @@ jobs:
 
           base = name if name else "rustdesk"
           shown_version = my_version if name else version
+          # 面向客户的两个开关（zydesk_ui.py 读它们）
+          hide_account = "0" if show_account else "1"
+          # 只有内置了服务器，才谈得上“不让改服务器”
+          lock_server = "1" if server and not show_server_settings else "0"
           values = {
               "APP_EXE": f"{base}.exe",
+              # 安装包的文件名（安装好的程序仍然是 APP_EXE）
+              "SETUP_EXE": f"{base}_Setup.exe",
               "OUT_NAME": f"{base}-{shown_version}-x86_64.exe",
               "ARTIFACT_NAME": f"{base}-windows-x64",
               "CUSTOM_BRAND": "1" if name else "0",
@@ -413,6 +479,8 @@ jobs:
               "UPDATE_PKG": f"server-update-{my_version}",
               # “关于”页显不显示“开源软件声明”入口（zydesk_ui.py 读它）
               "ZY_ABOUT_OSS": about_oss,
+              "ZY_HIDE_ACCOUNT": hide_account,
+              "ZY_LOCK_SERVER": lock_server,
           }
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
               for k, v in values.items():
@@ -421,7 +489,7 @@ jobs:
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write("## 这次编译的设置\n\n")
-              f.write("- 编译脚本版本：7\n")
+              f.write("- 编译脚本版本：8\n")
               f.write(f"- 软件名字：`{base}`" + ("" if name else "（没有改名）") + "\n")
               f.write("- 内置服务器：已内置（地址不在这里显示）\n" if server else "- 内置服务器：没有内置（使用官方公共服务器）\n")
               if name:
@@ -429,7 +497,7 @@ jobs:
                   f.write(f"- 开源软件声明里的源代码地址：{source_url}\n")
               f.write(f"- 官方内核版本：`{version}`\n")
               if name:
-                  f.write(f"- 安装包的文件名：`{values['APP_EXE']}`\n")
+                  f.write(f"- 安装包的文件名：`{values['SETUP_EXE']}`（安装好的程序是 `{values['APP_EXE']}`）\n")
               else:
                   f.write(f"- 成品文件名：`{values['OUT_NAME']}`\n")
 
@@ -762,7 +830,7 @@ jobs:
               "  https://github.com/rustdesk/rustdesk",
               "",
               f"{name} 和 RustDesk 一样，按 GNU Affero 通用公共许可证第 3 版（GNU AGPL-3.0）发布，",
-              "不提供任何担保。你可以按该许可证的条款使用、修改和再分发本软件。",
+              "不提供任何担保。您可以按该许可证的条款使用、修改和再分发本软件。",
               "许可证全文见同一文件夹里的 LICENSE.txt。",
               "",
               "本软件（修改后的版本）的完整源代码：",
@@ -935,7 +1003,7 @@ jobs:
           summary.write(f"- 升级文件：已生成（版本 `{version}`）\n")
 
       # 把成品分成两份（只在填了软件名字时）：
-      #   output/installer/软件名字.exe   安装包：名字固定，不带版本号。发给别人、自己安装都用它
+      #   output/installer/软件名字_Setup.exe   安装包：名字固定，不带版本号。发给别人、自己安装都用它
       #   output/server/                  发布在线更新用的一包：带版本号的同一个 exe + 三个升级文件
       # 两个 exe 是同一个文件的两份拷贝，所以升级文件里记的大小和指纹对两份都成立。
       - name: Arrange the downloads
@@ -944,11 +1012,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ./output/installer
-          cp "./output/$OUT_NAME" "./output/installer/$APP_EXE"
+          cp "./output/$OUT_NAME" "./output/installer/$SETUP_EXE"
           if [ -f ./output/rustdesk-update.json ]; then
             mkdir -p ./output/server
             mv "./output/$OUT_NAME" ./output/rustdesk-update.json ./output/rustdesk-update.json.sig ./output/latest.json ./output/server/
-            a=$(sha256sum "./output/installer/$APP_EXE" | cut -d' ' -f1)
+            a=$(sha256sum "./output/installer/$SETUP_EXE" | cut -d' ' -f1)
             b=$(sha256sum "./output/server/$OUT_NAME" | cut -d' ' -f1)
             if [ "$a" != "$b" ]; then
               echo "::error::安装包和升级包里的 exe 不一致"
@@ -966,11 +1034,11 @@ jobs:
             fi
           done
           ls -lR ./output
-          sha256sum "./output/installer/$APP_EXE"
+          sha256sum "./output/installer/$SETUP_EXE"
           {
             echo "## 下载哪一个"
             echo
-            echo "- **$APP_EXE**：安装包。发给别人、自己安装都用它。下载下来就是这一个文件，不用解压。"
+            echo "- **$SETUP_EXE**：安装包。发给别人、自己安装都用它。下载下来就是这一个文件，不用解压；双击它就进入安装界面。"
             if [ -d ./output/server ]; then
               echo "- **$UPDATE_PKG**：发布在线更新用的。原样传到你的服务器上，再运行 \`sudo zydesk-publish\`；不用解压，也不用发给别人。"
             else
@@ -978,19 +1046,19 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # 安装包：不打成压缩包，下载下来直接就是“软件名字.exe”
+      # 安装包：不打成压缩包，下载下来直接就是“软件名字_Setup.exe”
       - name: Upload installer
         id: upload_installer
         if: ${{ env.CUSTOM_BRAND == '1' }}
         continue-on-error: true
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ env.APP_EXE }}
-          path: ./output/installer/${{ env.APP_EXE }}
+          name: ${{ env.SETUP_EXE }}
+          path: ./output/installer/${{ env.SETUP_EXE }}
           archive: false
           if-no-files-found: error
 
-      # 万一上面那种“不压缩”的上传没成功，就退回去打成压缩包（解压出来仍然只有一个“软件名字.exe”）
+      # 万一上面那种“不压缩”的上传没成功，就退回去打成压缩包（解压出来仍然只有一个“软件名字_Setup.exe”）
       - name: Upload installer (zipped, only if the plain upload failed)
         if: ${{ env.CUSTOM_BRAND == '1' && steps.upload_installer.outcome == 'failure' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
