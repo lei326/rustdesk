@@ -5,11 +5,12 @@
 #   跑完后在这次运行页面最下面的 Artifacts 里下载：
 #     软件名字_Setup.exe（例如 ZyDesk_Setup.exe）   安装包。下载下来就是这一个文件，不用解压
 #     server-update-版本号              发布在线更新、更新官网时传到服务器上的那一包（配置了签名钥匙才有）
+#     zydesk-server-数字                自己的服务器程序。只有这个数字变了，才需要重新装到服务器上
 #
 # 这个文件只是把官方 flutter-build.yml 里“Windows x64”那一段单独拿出来，
 # 去掉了签名、MSI 和其他平台，并在编译前加了“应用自定义设置”“改代码”“换图标”几步。
 #
-# 脚本版本 9（2026-12-24）。填了软件名字时，除了改名、内置服务器、换图标，还会：
+# 脚本版本 10（2026-12-26）。填了软件名字时，除了改名、内置服务器、换图标，还会：
 #   - 把默认显示方式改成“适应窗口”
 #   - 运行同一个目录里的 zydesk_ui.py，把软件改成自己的样子
 #     （新的主界面、设备改名、青绿色主色、重做的“关于”页和安装界面、开关不再重开窗口）
@@ -36,15 +37,18 @@
 #     “显示账号相关入口”    不勾 = 登录、我的设备、可访问的设备这些要账号后台才能用的入口不显示
 #     “显示服务器设置”      不勾 = 内置了服务器时，设置里不显示服务器地址等选项，改文件名也不能换服务器
 #   - （版本 9）“显示服务器设置”不勾时，当前这种服务器用不了的几项也一并不显示：
-#     更改设备代码、启用 UDP / IPv6 / WebRTC 直连、Telegram 机器人。
+#     更改设备代码、启用 WebRTC 直连、Telegram 机器人。
 #     （以后如果换成支持这些功能的服务器，勾上这一项重新编译，它们就回来了。）
 #   - （版本 9）运行时多一栏“官网地址”，可以不填。填了以后“关于”页会多一个“官方网站”链接。
 #   - （版本 9）发布用的那一包（server-update-版本号）里多三个文件，给官网用：
 #     site.json（软件名字、版本、这一版对应的源代码地址）、LICENSE.txt、NOTICE.txt。
 #     服务器上运行 sudo zydesk-publish 时，官网上的版本号、下载按钮和开源软件声明会一起更新。
-#     需要配套的 zydesk_ui.py 是版本 8 或更新的。
+#   - （版本 10）多一个和客户端同时进行的小任务“编译服务器程序”：取官方开源版服务器的一个固定版本，
+#     用同一个目录里的 zydesk_server.py 改几处（让中继能走 UDP、让两台电脑能用 UDP / IPv6 直连），
+#     编译、自检，打成 zydesk-server-数字 这一包。装到服务器上用 zydesk-server-setup.sh（第 6 版起）。
+#     它编不成不影响客户端。需要配套的 zydesk_ui.py 是版本 10 或更新的。
 # 不填软件名字时，以上都不做，编出来的就是官方原版。
-# 需要两个文件都在 .github/workflows/ 目录里：my-windows-build.yml 和 zydesk_ui.py。
+# 需要三个文件都在 .github/workflows/ 目录里：my-windows-build.yml、zydesk_ui.py 和 zydesk_server.py。
 # 依据的官方版本：rustdesk/rustdesk 提交 0d0ed8b3ebaffb79f996c24dd583f84fc1c8ce37（1.5.5）。
 # 各种版本号和下载校验值在运行时直接从仓库里的 flutter-build.yml 读取，
 # 所以以后同步官方代码时，一般不需要改这个文件。
@@ -181,11 +185,11 @@ jobs:
           if run == "1" and not os.path.isfile(".github/workflows/zydesk_ui.py"):
               print("::error::找不到 .github/workflows/zydesk_ui.py。请把 zydesk_ui.py 也上传到仓库的 .github/workflows/ 目录（和 my-windows-build.yml 放在一起）")
               sys.exit(1)
-          # 两个文件要配套：这一版编译脚本需要版本 8 或更新的 zydesk_ui.py
+          # 几个文件要配套：这一版编译脚本需要版本 10 或更新的 zydesk_ui.py
           if run == "1":
               ui_text = open(".github/workflows/zydesk_ui.py", encoding="utf-8", errors="replace").read()
               v = re.search(r'^UI_VERSION = "([0-9]+)"', ui_text, re.M)
-              if not v or int(v.group(1)) < 8:
+              if not v or int(v.group(1)) < 10:
                   print("::error::仓库里的 zydesk_ui.py 是旧版本，和这个编译脚本不配套。请把新的 zydesk_ui.py 也上传到 .github/workflows/ 目录（覆盖旧的）")
                   sys.exit(1)
           # 许可证全文要随软件一起放进安装目录（编译快结束时才用到）。缺了它不要等编完才报错，这里先查
@@ -311,6 +315,166 @@ jobs:
           if len(new) > 60:
               summary.write(f"\n（还有 {len(new) - 60} 处没有列出）\n")
           sys.exit(1)
+
+  # 编译自己的服务器程序：hbbs（注册服务器）和 hbbr（中继）。
+  # 和客户端那几步同时进行，互不影响；这里编不成，客户端照样能编出来。
+  build-server:
+    name: 编译服务器程序
+    if: ${{ inputs.app_name != '' }}
+    # 服务器用的是 Ubuntu 22.04，编译也用同一个系统，编出来的程序才能直接在上面运行
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      # 用哪一版 Rust 编译：固定下来，每次编出来的都一样
+      RUST_VERSION: "1.97.0"
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Read which official server version to use
+        id: plan
+        shell: python3 {0}
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          import os, re, sys
+
+          path = ".github/workflows/zydesk_server.py"
+          if not os.path.isfile(path):
+              print(f"::error::找不到 {path}。请把 zydesk_server.py 也上传到仓库的 .github/workflows/ 目录（和 my-windows-build.yml 放在一起）。客户端不受影响")
+              sys.exit(1)
+          text = open(path, encoding="utf-8").read()
+          base = re.search(r'^BASE = "([0-9a-f]{40})"$', text, re.M)
+          version = re.search(r'^SERVER_VERSION = "([0-9]{1,4})"$', text, re.M)
+          if not base or not version:
+              print("::error::zydesk_server.py 里读不到 BASE 或 SERVER_VERSION，文件可能没有传完整，请重新上传")
+              sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"base={base.group(1)}\nversion={version.group(1)}\n")
+          print("official version:", base.group(1), "| our changes:", version.group(1))
+
+      - name: Checkout the official server
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: rustdesk/rustdesk-server
+          ref: ${{ steps.plan.outputs.base }}
+          path: server
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Apply server changes
+        env:
+          PYTHONUTF8: "1"
+          ZY_ROOT: server
+        run: python3 .github/workflows/zydesk_server.py
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libclang-dev
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+
+      - name: Build
+        working-directory: server
+        run: cargo "+$RUST_VERSION" build --release --locked --bin hbbs --bin hbbr
+
+      # 编出来的程序先在这里跑起来试一遍：端口都开了没有，新加的两样有没有回应
+      - name: Try the programs
+        shell: python3 {0}
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          import os, pathlib, socket, struct, subprocess, sys, tempfile, time
+
+          here = pathlib.Path("server/target/release").resolve()
+          work = tempfile.mkdtemp()
+          log = open(os.path.join(work, "log.txt"), "wb")
+          run = [subprocess.Popen([str(here / p), *a], cwd=work, stdout=log, stderr=log)
+                 for p, a in (("hbbr", ["-k", "_"]), ("hbbs", ["-r", "127.0.0.1", "-k", "_"]))]
+
+          def stop(problem=None):
+              for p in run:
+                  p.kill()
+              if problem:
+                  print(open(os.path.join(work, "log.txt"), encoding="utf-8", errors="replace").read()[-6000:])
+                  print("::error::" + problem)
+                  sys.exit(1)
+
+          def ask(port, data):
+              # 走 UDP 问一句，等回答；没有回答就再问，最多约 10 秒
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              s.settimeout(1)
+              s.connect(("127.0.0.1", port))
+              for _ in range(10):
+                  try:
+                      s.send(data)
+                      return s.getsockname()[1], s.recv(2000)
+                  except OSError:
+                      time.sleep(0.3)
+              return s.getsockname()[1], b""
+
+          for port in (21115, 21116, 21117):
+              for _ in range(50):
+                  try:
+                      socket.create_connection(("127.0.0.1", port), 1).close()
+                      break
+                  except OSError:
+                      time.sleep(0.2)
+              else:
+                  stop(f"服务器程序没有在 TCP {port} 端口上运行起来")
+          # hbbs：“你看到我的端口是多少”（TestNatRequest），应当答出真实的端口
+          me, answer = ask(21116, bytes([0xA2, 0x01, 0x00]))
+          told, shift = 0, 0
+          for b in answer[4:]:
+              told |= (b & 0x7F) << shift
+              shift += 7
+          if answer[:2] != bytes([0xAA, 0x01]) or answer[3:4] != b"\x08" or told != me:
+              stop(f"hbbs 对 UDP 端口询问的回答不对：{answer.hex()}（应当是 {me}）")
+          # hbbr：走 UDP 打个招呼，应当得到“同意建立连接”
+          _, answer = ask(21117, struct.pack("<IIIBB", 0x5A59, 0, 0, 1, 0x80))
+          if len(answer) != 14 or answer[:4] != struct.pack("<I", 0x5A59) or answer[12] & 0x13 != 3:
+              stop(f"hbbr 对 UDP 连接的回答不对：{answer.hex()}")
+          stop()
+          print("服务器程序自检通过")
+
+      - name: Pack
+        shell: python3 {0}
+        env:
+          PYTHONUTF8: "1"
+          SERVER_VERSION: ${{ steps.plan.outputs.version }}
+          SERVER_BASE: ${{ steps.plan.outputs.base }}
+        run: |
+          import hashlib, json, os, pathlib, shutil
+
+          out = pathlib.Path("server-out")
+          out.mkdir()
+          for p in ("hbbs", "hbbr"):
+              shutil.copyfile(f"server/target/release/{p}", out / p)
+          shutil.copyfile("server/LICENSE", out / "LICENSE.txt")
+          version, base = os.environ["SERVER_VERSION"], os.environ["SERVER_BASE"]
+          repo, commit = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
+          source = f"https://github.com/{repo}/blob/{commit}/.github/workflows/zydesk_server.py"
+          (out / "SOURCE.txt").write_text(
+              "这里的 hbbs 和 hbbr 是 RustDesk Server 的修改版，按 GNU AGPL-3.0 许可发布，不提供任何担保。\n"
+              "许可证全文见 LICENSE.txt。原作者：Purslane Ltd. 及 RustDesk 的其他贡献者。\n\n"
+              f"修改的版本：{version}\n"
+              f"官方源代码：https://github.com/rustdesk/rustdesk-server/tree/{base}\n"
+              f"改动（脚本，也是完整的改动内容）：{source}\n",
+              encoding="utf-8")
+          info = {"program": "zydesk-server", "version": int(version), "base": base, "source": source,
+                  "sha256": {p: hashlib.sha256((out / p).read_bytes()).hexdigest() for p in ("hbbs", "hbbr")}}
+          (out / "server.json").write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(f"- 下载项：`zydesk-server-{version}`。服务器上已经装过这个数字的，不用再装\n")
+
+      - name: Upload server program
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zydesk-server-${{ steps.plan.outputs.version }}
+          path: ./server-out/*
+          if-no-files-found: error
 
   build-windows:
     name: Windows x64
@@ -513,7 +677,7 @@ jobs:
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write("## 这次编译的设置\n\n")
-              f.write("- 编译脚本版本：9\n")
+              f.write("- 编译脚本版本：10\n")
               f.write(f"- 软件名字：`{base}`" + ("" if name else "（没有改名）") + "\n")
               f.write("- 内置服务器：已内置（地址不在这里显示）\n" if server else "- 内置服务器：没有内置（使用官方公共服务器）\n")
               if name:
