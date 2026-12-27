@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 改动脚本（版本 11）。
+"""ZyDesk 改动脚本（版本 12）。
 
 编译时由 my-windows-build.yml 调用，直接修改官方源码：
   1. 主色从蓝色改成青绿色
@@ -106,6 +106,18 @@
        都先说明后果再问一句：这三样一关，连接马上断开，要有人到那台电脑跟前才能重新打开
      - 没有动的：连接提示小窗里的“接受”和各项权限按钮，仍然只认那台电脑自己的鼠标
        （远程的人不能替对方同意连接；那里本来就不变灰）
+ 30. （版本 12）远程画面更流畅，最高 60 帧：
+     - 新文件 src/zy_smooth.rs：什么时候取下一帧、每帧用多少数据、各步花了多少时间
+     - 被控电脑抓到一帧画面后，复制一份就马上还给 Windows，不再等压缩完才还。以前处理
+       一帧只要比屏幕刷新一次（约 17 毫秒）长一点，就会每隔一帧丢一帧，设多高都只有 30 帧
+     - Intel 显卡压缩画面时，先用它专门的“低功耗”电路（快好几倍），没有的再用原来的方式、
+       选最快一档。这一处改的是编译时下载的 hwcodec 库，由新文件 res/zy_encoder.py 在编译前改好
+     - 编码选“自动”时，H265 在那台电脑上跟不上，就自动改用 H264；改了也没变快就换回来
+     - 远程期间，几毫秒的等待真的只等几毫秒（Windows 默认 15.6 毫秒才走一格）
+     - 没有手动设过帧率的：显卡压缩时上限 60 帧，处理器压缩时 30 帧。帧数多了，
+       每帧的数据相应减少，总流量不变；画面停下来时马上恢复，文字照样清楚
+     - 日志里每隔一段时间写一行各步的用时（以 smooth: 开头），画面不顺时看它就知道慢在哪一步
+     - 第一次连接某台电脑时，直连试 4 到 6 秒不通就改走中继，以前要等 18 秒
 
 每一处都是“找到原文 -> 换成新文”。原文找不到、或者次数不对时，脚本会报错停下，
 不会编出改了一半的东西。它只改这次编译用的临时副本，不改仓库里的源码。
@@ -127,7 +139,7 @@ import os
 import re
 import sys
 
-UI_VERSION = "11"
+UI_VERSION = "12"
 
 ROOT = os.environ.get("ZY_ROOT", ".")
 
@@ -165,6 +177,17 @@ RS_LIB = "src/lib.rs"
 RS_MEDIATOR = "src/rendezvous_mediator.rs"
 PK_UI = "libs/portable/src/ui.rs"
 PK_LABEL = "libs/portable/src/res/label.png"
+RS_VIDEO = "src/server/video_service.rs"
+RS_QOS = "src/server/video_qos.rs"
+RS_LOOP = "src/client/io_loop.rs"
+RS_SESSION = "src/ui_session_interface.rs"
+SC_DXGI = "libs/scrap/src/dxgi/mod.rs"
+SC_CODEC = "libs/scrap/src/common/codec.rs"
+CONSTS = "flutter/lib/consts.dart"
+BUILD_PY = "build.py"
+# 官方的子仓库。只检查界面代码的那个任务不下载它，那时这一处跳过（见 main）
+HBB_DIR = "libs/hbb_common"
+HBB_CONFIG = HBB_DIR + "/src/config.rs"
 
 PATCHES = []
 
@@ -4942,6 +4965,742 @@ patch(RS_TRAY, "右下角图标：记住现在有几个人连着（二），确�
 """)
 
 
+# ---------------------------------------------------------------- 9j. 画面流畅（版本 12）
+#
+# 新文件 src/zy_smooth.rs 和 res/zy_encoder.py 的内容在后面的 NEW_FILES 里；这里是把它们接到
+# 原来的代码上。
+
+patch(SC_DXGI, "抓屏：自己的画面副本（一）", r"""    frame_state: FrameState,
+    hdr: Option<hdr::HdrToSdr>,
+}
+
+impl Capturer {
+""", r"""    frame_state: FrameState,
+    hdr: Option<hdr::HdrToSdr>,
+    // ZyDesk: our own copy of the picture, so that the one lent by Windows goes back at once.
+    zy_copy: ComPtr<ID3D11Texture2D>,
+    // ZyDesk: the texture behind `surface`, used again for the next picture.
+    zy_staging: ComPtr<ID3D11Texture2D>,
+    zy_surface_mapped: bool,
+    zy_memory: Vec<u8>,
+}
+
+impl Capturer {
+""")
+
+patch(SC_DXGI, "抓屏：不再从未定义的内存开始", r"""        #[allow(invalid_value)]
+        let mut desc = unsafe { mem::MaybeUninit::uninit().assume_init() };
+        #[allow(invalid_value)]
+        let mut adapter_desc1 = unsafe { mem::MaybeUninit::uninit().assume_init() };
+        let mut gdi_capturer = None;
+""", r"""        // ZyDesk: these begin as zero, see load_frame.
+        let mut desc: DXGI_OUTDUPL_DESC = unsafe { mem::zeroed() };
+        let mut adapter_desc1: DXGI_ADAPTER_DESC1 = unsafe { mem::zeroed() };
+        let mut gdi_capturer = None;
+""")
+
+patch(SC_DXGI, "抓屏：自己的画面副本（二）", r"""            frame_state: FrameState::Idle,
+            hdr: None,
+        })
+""", r"""            frame_state: FrameState::Idle,
+            hdr: None,
+            zy_copy: ComPtr(ptr::null_mut()),
+            zy_staging: ComPtr(ptr::null_mut()),
+            zy_surface_mapped: false,
+            zy_memory: Vec::new(),
+        })
+""")
+
+patch(SC_DXGI, "抓屏：只有鼠标动的更新不算一帧；把画面复制到自己的显存里", r"""    unsafe fn load_frame(&mut self, timeout: UINT) -> io::Result<(*const u8, i32)> {
+        if self.duplication.0.is_null() {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
+        let mut frame = ptr::null_mut();
+        #[allow(invalid_value)]
+        let mut info = mem::MaybeUninit::uninit().assume_init();
+
+        wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame))?;
+        self.frame_state = FrameState::Acquired;
+        let frame = ComPtr(frame);
+
+        if *info.LastPresentTime.QuadPart() == 0 {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+
+        #[allow(invalid_value)]
+        let mut rect = mem::MaybeUninit::uninit().assume_init();
+""", r"""    // ZyDesk: waits for the next picture. News that is only about the mouse pointer brings no
+    // picture; it is given back and the waiting goes on, so that moving the mouse does not cost
+    // pictures. `counted`: also leave out pictures Windows does not count as new.
+    unsafe fn zy_next_picture(
+        &mut self,
+        timeout: UINT,
+        counted: bool,
+    ) -> io::Result<ComPtr<IDXGIResource>> {
+        let begun = std::time::Instant::now();
+        loop {
+            let left = (timeout as u128).saturating_sub(begun.elapsed().as_millis()) as UINT;
+            let mut frame = ptr::null_mut();
+            let mut info: DXGI_OUTDUPL_FRAME_INFO = mem::zeroed();
+            wrap_hresult((*self.duplication.0).AcquireNextFrame(left, &mut info, &mut frame))?;
+            self.frame_state = FrameState::Acquired;
+            let frame = ComPtr(frame);
+            if *info.LastPresentTime.QuadPart() != 0 && !(counted && info.AccumulatedFrames == 0) {
+                return Ok(frame);
+            }
+            drop(frame);
+            self.release_frame()?;
+            if left == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+        }
+    }
+
+    // ZyDesk: copies the picture into our own texture. As long as we hold the one lent by Windows,
+    // the next picture is not prepared, and whoever holds it a little too long gets every second
+    // one only. None: this one has to be used itself.
+    unsafe fn zy_keep(&mut self, source: *mut ID3D11Texture2D) -> Option<*mut ID3D11Texture2D> {
+        let mut desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
+        (*source).GetDesc(&mut desc);
+        if desc.MipLevels != 1 || desc.ArraySize != 1 || desc.SampleDesc.Count != 1 {
+            return None;
+        }
+        if !self.zy_copy.is_null() {
+            let mut have: D3D11_TEXTURE2D_DESC = mem::zeroed();
+            (*self.zy_copy.0).GetDesc(&mut have);
+            if (have.Width, have.Height, have.Format) != (desc.Width, desc.Height, desc.Format) {
+                self.zy_copy = ComPtr(ptr::null_mut());
+            }
+        }
+        if self.zy_copy.is_null() {
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+            let mut copy = ptr::null_mut();
+            let res = (*self.device.0).CreateTexture2D(&desc, ptr::null(), &mut copy);
+            if res != S_OK || copy.is_null() {
+                return None;
+            }
+            self.zy_copy = ComPtr(copy);
+        }
+        (*self.context.0).CopyResource(self.zy_copy.0 as *mut _, source as *mut _);
+        Some(self.zy_copy.0)
+    }
+
+    unsafe fn load_frame(&mut self, timeout: UINT) -> io::Result<(*const u8, i32)> {
+        if self.duplication.0.is_null() {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
+        let frame = self.zy_next_picture(timeout, false)?;
+
+        // ZyDesk: begins as zero. Beginning with undefined memory allows the compiler to leave out
+        // everything that follows, and newer ones do.
+        let mut rect: DXGI_MAPPED_RECT = mem::zeroed();
+""")
+
+patch(SC_DXGI, "抓屏：读到内存里的画面，读完马上把原来的还给 Windows", r"""            wrap_hresult((*self.duplication.0).MapDesktopSurface(&mut rect))?;
+            self.frame_state = FrameState::Mapped;
+        } else {
+            self.surface = ComPtr(self.ohgodwhat(frame.0)?);
+            wrap_hresult((*self.surface.0).Map(&mut rect, DXGI_MAP_READ))?;
+            self.frame_state = FrameState::Mapped;
+        }
+        Ok((rect.pBits, rect.Pitch))
+    }
+
+    // copy from GPU memory to system memory
+    unsafe fn ohgodwhat(&mut self, frame: *mut IDXGIResource) -> io::Result<*mut IDXGISurface> {
+        let mut texture: *mut ID3D11Texture2D = ptr::null_mut();
+        (*frame).QueryInterface(
+            &IID_ID3D11Texture2D,
+            &mut texture as *mut *mut _ as *mut *mut _,
+        );
+        let texture = ComPtr(texture);
+
+        #[allow(invalid_value)]
+        let mut texture_desc = mem::MaybeUninit::uninit().assume_init();
+""", r"""            wrap_hresult((*self.duplication.0).MapDesktopSurface(&mut rect))?;
+            self.frame_state = FrameState::Mapped;
+            // ZyDesk: copied and given back at once here too.
+            let rows = match self.display.rotation() {
+                DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270 => self.width,
+                _ => self.height,
+            };
+            let size = rect.Pitch.max(0) as usize * rows;
+            self.zy_memory.resize(size, 0);
+            ptr::copy_nonoverlapping(rect.pBits, self.zy_memory.as_mut_ptr(), size);
+            rect.pBits = self.zy_memory.as_mut_ptr();
+            drop(frame);
+            let _ = self.zy_give_back();
+        } else {
+            self.ohgodwhat(frame.0)?;
+            wrap_hresult((*self.surface.0).Map(&mut rect, DXGI_MAP_READ))?;
+            self.zy_surface_mapped = true;
+            // ZyDesk: the copy is there, so Windows gets its picture back before it is converted
+            // and compressed. The copy stays mapped until the next picture.
+            drop(frame);
+            let _ = self.zy_give_back();
+        }
+        Ok((rect.pBits, rect.Pitch))
+    }
+
+    // copy from GPU memory to system memory
+    unsafe fn ohgodwhat(&mut self, frame: *mut IDXGIResource) -> io::Result<()> {
+        let mut texture: *mut ID3D11Texture2D = ptr::null_mut();
+        (*frame).QueryInterface(
+            &IID_ID3D11Texture2D,
+            &mut texture as *mut *mut _ as *mut *mut _,
+        );
+        let texture = ComPtr(texture);
+
+        let mut texture_desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
+""")
+
+patch(SC_DXGI, "抓屏：读取用的那块显存重复使用，不再每帧新建（一）", r"""        texture_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        texture_desc.MiscFlags = 0;
+
+        let mut readable = ptr::null_mut();
+""", r"""        texture_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        texture_desc.MiscFlags = 0;
+
+        // ZyDesk: making a new one for every picture costs time each time.
+        if !self.zy_staging.is_null() && !self.surface.is_null() {
+            let mut have: D3D11_TEXTURE2D_DESC = mem::zeroed();
+            (*self.zy_staging.0).GetDesc(&mut have);
+            if (have.Width, have.Height, have.Format)
+                == (texture_desc.Width, texture_desc.Height, texture_desc.Format)
+            {
+                (*self.context.0).CopyResource(self.zy_staging.0 as *mut _, source as *mut _);
+                return Ok(());
+            }
+        }
+
+        let mut readable = ptr::null_mut();
+""")
+
+patch(SC_DXGI, "抓屏：读取用的那块显存重复使用，不再每帧新建（二）", r"""        (*self.context.0).CopyResource(readable.0 as *mut _, source as *mut _);
+
+        Ok(surface)
+    }
+""", r"""        (*self.context.0).CopyResource(readable.0 as *mut _, source as *mut _);
+
+        self.surface = ComPtr(surface);
+        self.zy_staging = readable;
+        Ok(())
+    }
+""")
+
+patch(SC_DXGI, "抓屏：等下一帧", r"""            self.release_frame()?;
+            let mut frame = ptr::null_mut();
+            #[allow(invalid_value)]
+            let mut info = mem::MaybeUninit::uninit().assume_init();
+
+            wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame))?;
+            self.frame_state = FrameState::Acquired;
+            let frame = ComPtr(frame);
+
+            if info.AccumulatedFrames == 0 || *info.LastPresentTime.QuadPart() == 0 {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+
+            let mut texture: *mut ID3D11Texture2D = ptr::null_mut();
+""", r"""            self.release_frame()?;
+            let frame = self.zy_next_picture(timeout, true)?;
+
+            let mut texture: *mut ID3D11Texture2D = ptr::null_mut();
+""")
+
+patch(SC_DXGI, "抓屏：记住画面是不是 Windows 借给我们的", r"""            let texture = ComPtr(texture);
+            self.texture = texture;
+
+            let mut frame_desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
+            (*self.texture.0).GetDesc(&mut frame_desc);
+            if frame_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                let converted = self.tonemap(self.texture.0, &frame_desc)?;
+                (*converted).AddRef();
+                self.texture = ComPtr(converted);
+            }
+""", r"""            let texture = ComPtr(texture);
+            self.texture = texture;
+            // ZyDesk: whether the picture is still the one lent by Windows.
+            let mut lent = true;
+
+            let mut frame_desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
+            (*self.texture.0).GetDesc(&mut frame_desc);
+            if frame_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                let converted = self.tonemap(self.texture.0, &frame_desc)?;
+                (*converted).AddRef();
+                self.texture = ComPtr(converted);
+                lent = false;
+            }
+""")
+
+patch(SC_DXGI, "抓屏：复制好就马上还给 Windows", r"""                            final_texture = self.rotate.texture.0 .0 as *mut c_void;
+                            rotation = 0;
+                        }
+                    }
+                }
+            }
+            Ok((final_texture, rotation))
+        }
+    }
+
+    fn release_frame(&mut self) -> io::Result<()> {
+        if self.duplication.is_null() {
+            return Ok(());
+        }
+        let mut first_error = None;
+        // Unmap before ReleaseFrame invalidates the desktop surface; use the same
+        // order for staging surfaces. Cleanup advances Mapped -> Acquired -> Idle,
+        // while Idle is a no-op. Advance state even on errors to avoid retrying
+        // cleanup, but still attempt ReleaseFrame if unmapping fails.
+        unsafe {
+            if self.frame_state == FrameState::Mapped {
+                let result = if self.fastlane {
+                    wrap_hresult((*self.duplication.0).UnMapDesktopSurface())
+                } else if !self.surface.is_null() {
+                    wrap_hresult((*self.surface.0).Unmap())
+                } else {
+                    Ok(())
+                };
+                self.frame_state = FrameState::Acquired;
+""", r"""                            final_texture = self.rotate.texture.0 .0 as *mut c_void;
+                            rotation = 0;
+                            lent = false;
+                        }
+                    }
+                }
+            }
+            if lent {
+                if let Some(copy) = self.zy_keep(self.texture.0) {
+                    final_texture = copy as *mut c_void;
+                    lent = false;
+                }
+            }
+            if !lent {
+                // ZyDesk: our own picture now. The orders to copy it are already with the graphics
+                // chip, so Windows gets its one back at once and can prepare the next.
+                if final_texture != self.texture.0 as *mut c_void {
+                    self.texture = ComPtr(ptr::null_mut());
+                }
+                drop(frame);
+                let _ = self.zy_give_back();
+            }
+            Ok((final_texture, rotation))
+        }
+    }
+
+    fn release_frame(&mut self) -> io::Result<()> {
+        let mut unmapped = Ok(());
+        if self.zy_surface_mapped {
+            self.zy_surface_mapped = false;
+            if !self.surface.is_null() {
+                unmapped = wrap_hresult(unsafe { (*self.surface.0).Unmap() });
+            }
+        }
+        unmapped.and(self.zy_give_back())
+    }
+
+    // ZyDesk: gives the picture lent by Windows back; our own copies of it stay as they are.
+    fn zy_give_back(&mut self) -> io::Result<()> {
+        if self.duplication.is_null() {
+            return Ok(());
+        }
+        let mut first_error = None;
+        // Unmap before ReleaseFrame invalidates the desktop surface. Cleanup
+        // advances Mapped -> Acquired -> Idle, while Idle is a no-op. Advance
+        // state even on errors to avoid retrying cleanup, but still attempt
+        // ReleaseFrame if unmapping fails.
+        unsafe {
+            if self.frame_state == FrameState::Mapped {
+                let result = if self.fastlane {
+                    wrap_hresult((*self.duplication.0).UnMapDesktopSurface())
+                } else {
+                    Ok(())
+                };
+                self.frame_state = FrameState::Acquired;
+""")
+
+patch(RS_LIB, "新文件：画面流畅", r"""mod zy_relay;
+""", r"""mod zy_relay;
+mod zy_smooth;
+""")
+
+patch(RS_VIDEO, "发送画面：远程期间等待更精确，抓屏的线程稍微优先", r"""fn run(vs: VideoService) -> ResultType<()> {
+    let mut _raii = Raii::new(vs.idx, vs.sp.name());
+""", r"""fn run(vs: VideoService) -> ResultType<()> {
+    let mut _raii = Raii::new(vs.idx, vs.sp.name());
+    // ZyDesk: see zy_smooth.rs.
+    let _session = crate::zy_smooth::Session::begin();
+    let _ahead = crate::zy_smooth::Ahead::begin();
+""")
+
+patch(RS_VIDEO, "发送画面：取帧的节奏、每帧的数据量、各步用时", r"""    let (mut second_instant, mut send_counter) = (Instant::now(), 0);
+
+    while sp.ok() {
+""", r"""    let (mut second_instant, mut send_counter) = (Instant::now(), 0);
+    let mut pace = crate::zy_smooth::Pace::default();
+    let mut share = crate::zy_smooth::Share::default();
+    let mut meter = crate::zy_smooth::Meter::default();
+    let mut part = 1.0;
+
+    while sp.ok() {
+""")
+
+patch(RS_VIDEO, "发送画面：帧数多时每帧少用一些数据（一）", r"""        check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
+        check_qos(
+""", r"""        check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
+        // Encoders on the processor reckon with the real number of pictures themselves.
+        let new_part = if encoder.is_hardware() && encoder.support_changing_quality() {
+            share.part()
+        } else {
+            1.0
+        };
+        check_qos(
+""")
+
+patch(RS_VIDEO, "发送画面：帧数多时每帧少用一些数据（二）", r"""            &mut second_instant,
+            &sp.name(),
+        )?;
+        // On macOS, a refresh here""", r"""            &mut second_instant,
+            &sp.name(),
+            new_part,
+            &mut part,
+        )?;
+        // On macOS, a refresh here""")
+
+patch(RS_VIDEO, "发送画面：记下画面抓到的时间", r"""            Ok(frame) => {
+                repeat_encode_counter = 0;
+                if frame.valid() {
+                    let screenshot_key""", r"""            Ok(frame) => {
+                repeat_encode_counter = 0;
+                let captured = Instant::now();
+                if frame.valid() {
+                    let screenshot_key""")
+
+patch(RS_VIDEO, "发送画面：量一量压缩用了多久，H265 跟不上就换 H264", r"""                    static_refresh.on_frame_encoded(&result);
+                    frame_controller.set_send(now, result.send_conn_ids);
+                    send_counter += 1;
+                }
+""", r"""                    static_refresh.on_frame_encoded(&result);
+                    frame_controller.set_send(now, result.send_conn_ids);
+                    send_counter += 1;
+                    let encoded = Instant::now();
+                    share.picture(encoded);
+                    meter.picture(now, captured, encoded);
+                    // ZyDesk: H265 or H264, whichever this computer can keep up with.
+                    if encoder.is_hardware() {
+                        if let Some(work) = meter.usual_work() {
+                            let wanted = VIDEO_QOS.lock().unwrap().fps();
+                            if let Some(slow) = crate::zy_smooth::judge(codec_format, wanted, work)
+                            {
+                                Encoder::set_h265_slow(slow);
+                                Encoder::update(scrap::codec::EncodingUpdate::Check);
+                            }
+                        }
+                    }
+                }
+""")
+
+patch(RS_VIDEO, "发送画面：帧率高时，不要太快就以为抓不到画面", r"""                    if try_gdi > 0 && !c.is_gdi() {
+                        if try_gdi > 3 {
+""", r"""                    if try_gdi > 0 && !c.is_gdi() {
+                        // ZyDesk: at 60 pictures a second three empty rounds are over too soon to
+                        // tell that nothing will come.
+                        if try_gdi > 3 && start.elapsed().as_millis() > 300 {
+""")
+
+patch(RS_VIDEO, "发送画面：画面停住时恢复每帧的数据量", r"""                static_refresh.try_encode(
+                    &yuv,
+""", r"""                share.still(Instant::now());
+                static_refresh.try_encode(
+                    &yuv,
+""")
+
+patch(RS_VIDEO, "发送画面：量一量交给连接用了多久", r"""        let mut fetched_conn_ids = HashSet::new();
+        let timeout_millis = 3_000u64;
+""", r"""        let handing = Instant::now();
+        let mut fetched_conn_ids = HashSet::new();
+        let timeout_millis = 3_000u64;
+""")
+
+patch(RS_VIDEO, "发送画面：按约定的时间取下一帧，隔一段时间在日志里写一行", r"""        DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
+
+        let elapsed = now.elapsed();
+        // may need to enable frame(timeout)
+        log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
+        if elapsed < spf {
+            std::thread::sleep(spf - elapsed);
+        }
+    }
+""", r"""        DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
+        meter.handed(handing.elapsed());
+        meter.report((1.0 / spf.as_secs_f32()).round() as _, || {
+            format!(
+                "{codec_format:?} {capture_width}x{capture_height}, {}, share {part:.2}",
+                zy_way(&c, &encoder_cfg)
+            )
+        });
+
+        // may need to enable frame(timeout)
+        log::trace!("{:?} {:?}", time::Instant::now(), now.elapsed());
+        pace.wait(now, spf);
+    }
+""")
+
+patch(RS_VIDEO, "发送画面：帧数多时每帧少用一些数据（三）", r"""    second_instant: &mut Instant,
+    name: &str,
+) -> ResultType<()> {
+    let mut video_qos = VIDEO_QOS.lock().unwrap();
+    *spf = video_qos.spf();
+    if *ratio != video_qos.ratio() {
+        *ratio = video_qos.ratio();
+        if encoder.support_changing_quality() {
+            allow_err!(encoder.set_quality(*ratio));
+            video_qos.store_bitrate(encoder.bitrate());
+        } else {
+""", r"""    second_instant: &mut Instant,
+    name: &str,
+    new_part: f32,
+    part: &mut f32,
+) -> ResultType<()> {
+    let mut video_qos = VIDEO_QOS.lock().unwrap();
+    *spf = video_qos.spf();
+    if *ratio != video_qos.ratio() || *part != new_part {
+        *ratio = video_qos.ratio();
+        *part = new_part;
+        if encoder.support_changing_quality() {
+            // ZyDesk: `part` is what one picture may have of the usual amount of data. The rate
+            // that goes on the line, and is reckoned with, stays the same.
+            allow_err!(encoder.set_quality(*ratio * *part));
+            video_qos.store_bitrate((encoder.bitrate() as f32 / *part) as _);
+        } else {
+""")
+
+patch(RS_VIDEO, "发送画面：日志里写明画面怎么抓、怎么压缩", r"""struct Raii {
+    display_idx: usize,
+    name: String,
+    try_vram: bool,
+}
+""", r"""// ZyDesk: for the log: how the picture is taken and compressed.
+fn zy_way(_c: &CapturerInfo, cfg: &EncoderCfg) -> &'static str {
+    #[cfg(windows)]
+    if _c.is_gdi() {
+        return if matches!(cfg, EncoderCfg::VPX(_) | EncoderCfg::AOM(_)) {
+            "gdi and processor"
+        } else {
+            "gdi and graphics chip"
+        };
+    }
+    match cfg {
+        EncoderCfg::VPX(_) | EncoderCfg::AOM(_) => "processor",
+        #[cfg(feature = "hwcodec")]
+        EncoderCfg::HWRAM(_) => "graphics chip by way of memory",
+        #[cfg(feature = "vram")]
+        EncoderCfg::VRAM(_) => "graphics chip",
+    }
+}
+
+struct Raii {
+    display_idx: usize,
+    name: String,
+    try_vram: bool,
+}
+""")
+
+patch(RS_QOS, "帧率：控制端说出上限之前先按 60（一）", r"""pub const FPS: u32 = 30;
+""", r"""pub const FPS: u32 = 30;
+// ZyDesk: the limit until the viewer has named one, so that the start is not held up at 30.
+const FIRST_LIMIT: u32 = 60;
+""")
+
+patch(RS_QOS, "帧率：控制端说出上限之前先按 60（二）", r"""        let mut fps = self.custom_fps.unwrap_or(FPS);
+""", r"""        let mut fps = self.custom_fps.unwrap_or(FIRST_LIMIT);
+""")
+
+patch(SC_CODEC, "编码选择：记住这台电脑的 H265 太慢（一）", r"""pub const ENCODE_NEED_SWITCH: &'static str = "ENCODE_NEED_SWITCH";
+""", r"""// ZyDesk: this computer is too slow with H265, see src/zy_smooth.rs.
+static H265_SLOW: AtomicBool = AtomicBool::new(false);
+
+pub const ENCODE_NEED_SWITCH: &'static str = "ENCODE_NEED_SWITCH";
+""")
+
+patch(SC_CODEC, "编码选择：记住这台电脑的 H265 太慢（二）", r"""    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+#[cfg(feature = "hwcodec")]
+use crate::hwcodec::*;
+""", r"""    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Instant,
+};
+
+#[cfg(feature = "hwcodec")]
+use crate::hwcodec::*;
+""")
+
+patch(SC_CODEC, "编码选择：H265 太慢时，自动模式用 H264", r"""        if h265_useable {
+            auto_codec = CodecFormat::H265;
+        }
+""", r"""        // ZyDesk: unless H265 has turned out to be too slow on this computer.
+        if h265_useable && !(h264_useable && H265_SLOW.load(Ordering::Relaxed)) {
+            auto_codec = CodecFormat::H265;
+        }
+""")
+
+patch(SC_CODEC, "编码选择：由 zy_smooth 告诉它", r"""    #[inline]
+    pub fn negotiated_codec() -> CodecFormat {
+""", r"""    /// ZyDesk: whether H264 is to be preferred over H265, see src/zy_smooth.rs.
+    pub fn set_h265_slow(slow: bool) {
+        H265_SLOW.store(slow, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn negotiated_codec() -> CodecFormat {
+""")
+
+patch(RS_CLIENT, "控制端：没有手动设过帧率时用多少", r"""pub const SEC30: Duration = Duration::from_secs(30);
+""", r"""pub const SEC30: Duration = Duration::from_secs(30);
+/// ZyDesk: pictures a second, unless the user has chosen another number: the first where the
+/// remote computer's graphics chip compresses them (H264, H265), the second where its processor
+/// has to.
+pub const ZY_FPS: (usize, usize) = (60, 30);
+// ZyDesk: says that the user has set the frame rate for this computer.
+const ZY_FPS_CHOSEN: &str = "zy-fps-chosen";
+""")
+
+patch(RS_CLIENT, "控制端：以前版本自动存下的 30 不算手动设的", r"""    pub fn load_config(&self) -> PeerConfig {
+        debug_assert!(self.id.len() > 0);
+        PeerConfig::load(&self.id)
+    }
+""", r"""    pub fn load_config(&self) -> PeerConfig {
+        debug_assert!(self.id.len() > 0);
+        let mut config = PeerConfig::load(&self.id);
+        // ZyDesk: the 30 of earlier versions is in there even if the user never chose it.
+        const FPS: &str = "custom-fps";
+        if !config.options.contains_key(ZY_FPS_CHOSEN)
+            && config.options.get(FPS).map_or(false, |fps| fps == "30")
+            && config::UserDefaultConfig::load().get(FPS) != "30"
+        {
+            let fps = ZY_FPS.0.to_string();
+            config.options.insert(FPS.to_owned(), fps);
+        }
+        config
+    }
+""")
+
+patch(RS_CLIENT, "控制端：自定义画质的默认帧率", r"""                let mut custom_fps = custom_fps.parse().unwrap_or(30);
+""", r"""                let mut custom_fps = custom_fps.parse().unwrap_or(ZY_FPS.0 as _);
+""")
+
+patch(RS_CLIENT, "控制端：记住用户手动设过帧率", r"""            config
+                .options
+                .insert("custom-fps".to_owned(), fps.to_string());
+            self.save_config(config);
+""", r"""            config
+                .options
+                .insert("custom-fps".to_owned(), fps.to_string());
+            config
+                .options
+                .insert(ZY_FPS_CHOSEN.to_owned(), "Y".to_owned());
+            self.save_config(config);
+""")
+
+patch(RS_LOOP, "控制端：帧率上限按对方怎么压缩来定", r"""        let mut custom_fps = custom_fps.unwrap_or(30);
+        if custom_fps < 5 || custom_fps > 120 {
+            custom_fps = 30;
+        }
+""", r"""        // ZyDesk: see ZY_FPS.
+        let usual_fps = match self.video_format {
+            CodecFormat::H264 | CodecFormat::H265 => client::ZY_FPS.0,
+            _ => client::ZY_FPS.1,
+        };
+        let mut custom_fps = custom_fps.unwrap_or(usual_fps);
+        if custom_fps < 5 || custom_fps > 120 {
+            custom_fps = usual_fps;
+        }
+""")
+
+patch(RS_LOOP, "控制端：对方改用处理器压缩时，马上降低上限", r"""        if last_auto_fps.is_none() || should_decrease || should_increase {
+""", r"""        // ZyDesk: the limit is lower now that the remote computer uses its processor.
+        let above_limit = last_auto_fps.map_or(false, |fps| fps > custom_fps);
+        if last_auto_fps.is_none() || should_decrease || should_increase || above_limit {
+""")
+
+patch(RS_SESSION, "控制端：从自定义画质换回别的画质时，帧率回到默认", r"""            if custom_fps.unwrap_or(30) != 30 {
+                // non custom quality use 30 fps
+                let msg = self.lc.write().unwrap().set_custom_fps(30, false);
+                self.send(Data::Message(msg));
+            }
+""", r"""            if custom_fps.is_some() {
+                // ZyDesk: back to the usual frame rate. fps_control() lowers it where the remote
+                // computer has to use its processor.
+                let mut lc = self.lc.write().unwrap();
+                let msg = lc.set_custom_fps(crate::client::ZY_FPS.0 as _, false);
+                *lc.custom_fps.lock().unwrap() = None;
+                drop(lc);
+                self.send(Data::Message(msg));
+            }
+""")
+
+patch(CONSTS, "自定义画质里的默认帧率（界面）", r"""const double kDefaultFps = 30;
+""", r"""const double kDefaultFps = 60;
+""")
+
+patch(HBB_CONFIG, "自定义画质里的默认帧率（设置）", r"""            keys::OPTION_CUSTOM_FPS => self.get_num_string(key, 30.0, 5.0, 120.0),
+""", r"""            keys::OPTION_CUSTOM_FPS => self.get_num_string(key, 60.0, 5.0, 120.0),
+""")
+
+patch(RS_CLIENT, "连接：中继请求没有回音时，6 秒后再问一次", r"""            if let Some(msg_in) =
+                crate::get_next_nonkeyexchange_msg(&mut socket, Some(CONNECT_TIMEOUT)).await
+            {
+                if let Some(rendezvous_message::Union::RelayResponse(rs)) = msg_in.union {
+""", r"""            // ZyDesk: the answer takes a second or two. When none comes the request got lost, and
+            // asking again soon is better than waiting out the full time each time.
+            let patience = if i < 3 { 6_000 } else { CONNECT_TIMEOUT };
+            if let Some(msg_in) =
+                crate::get_next_nonkeyexchange_msg(&mut socket, Some(patience)).await
+            {
+                if let Some(rendezvous_message::Union::RelayResponse(rs)) = msg_in.union {
+""")
+
+patch(RS_CLIENT, "连接：第一次连接时，直连不再试满 18 秒（一）", r"""                        connect_timeout = CONNECT_TIMEOUT;
+                        if direct_failures > 0 {
+                            connect_timeout = punch_time_used * 6;
+                        }
+""", r"""                        connect_timeout = punch_time_used * 6;
+                        if direct_failures == 0 {
+                            connect_timeout = connect_timeout.max(4_000);
+                        }
+""")
+
+patch(RS_CLIENT, "连接：第一次连接时，直连不再试满 18 秒（二）", r"""                    let n = if direct_failures > 0 { 3 } else { 6 };
+                    connect_timeout = punch_time_used * (n as u64);
+                }
+""", r"""                    let n = if direct_failures > 0 { 3 } else { 6 };
+                    connect_timeout = punch_time_used * (n as u64);
+                }
+                // ZyDesk: where a direct connection is possible it is there within a second or
+                // two. Trying for 18 seconds before using the relay made the first connection to a
+                // computer look as if it had failed.
+                connect_timeout = connect_timeout.min(6_000);
+""")
+
+patch(BUILD_PY, "编译前，先让 Intel 显卡的编码器快起来", r"""    if not skip_cargo:
+        system2(f'cargo build --locked --features {features} --lib --release')
+        if not os.path.exists("target/release/librustdesk.dll"):
+""", r"""    if not skip_cargo:
+        # ZyDesk: see the file.
+        system2('python3 res/zy_encoder.py')
+        system2(f'cargo build --locked --features {features} --lib --release')
+        if not os.path.exists("target/release/librustdesk.dll"):
+""")
+
+
 # ---------------------------------------------------------------- 10. 中文翻译
 
 # 界面代码里写的是英文（左边），中文界面显示右边；别的语言显示英文原文。
@@ -6938,6 +7697,657 @@ async fn connect_udp(relay_server: &str) -> ResultType<Stream> {
     Ok(Stream::Tcp(FramedStream::from(stream, local_addr)))
 }
 ''',
+    "src/zy_smooth.rs": r'''//! Keeps the remote picture moving evenly.
+//!
+//! Most screens are redrawn every 16.7 ms. A program that needs only a little longer than that for
+//! one picture, or sleeps a little longer than it meant to, misses every second redraw and shows
+//! 30 pictures a second instead of 60, whatever was asked for. This file holds what keeps the
+//! controlled computer within that time:
+//!
+//! - `Session`: waits of a few milliseconds really take a few milliseconds;
+//! - `Pace`: the next picture is taken by appointment, so that small delays do not add up;
+//! - `Share`: twice the pictures do not mean twice the data;
+//! - `Meter`: how long each step takes, for the log and for the next point;
+//! - `judge`: whether H264 is to be used because H265 is too slow on this computer.
+//!
+//! The other half is in libs/scrap/src/dxgi/mod.rs: a picture lent by Windows is copied and given
+//! back at once.
+
+use hbb_common::log;
+use scrap::CodecFormat;
+use std::{
+    collections::VecDeque,
+    marker::PhantomData,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+/// While one of these lives, short waits are short.
+///
+/// Windows otherwise ends every wait with a tick of its clock, 15.6 ms apart: waiting 1 ms for the
+/// graphics chip, or until the next packet is due, then costs almost a whole picture. Since Windows
+/// 10 version 2004 each program has to ask for itself, and since Windows 11 a program without a
+/// visible window also has to say that it means it.
+pub struct Session(());
+
+static SESSIONS: Mutex<usize> = Mutex::new(0);
+
+impl Session {
+    pub fn begin() -> Self {
+        let mut n = SESSIONS.lock().unwrap();
+        *n += 1;
+        if *n == 1 {
+            os::short_waits(true);
+        }
+        Self(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let mut n = SESSIONS.lock().unwrap();
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            os::short_waits(false);
+        }
+    }
+}
+
+/// While this lives, the thread that made it runs ahead of ordinary programs, so that a busy
+/// computer can still be controlled. It has to be dropped by the same thread.
+pub struct Ahead(PhantomData<*const ()>);
+
+impl Ahead {
+    pub fn begin() -> Self {
+        os::ahead(true);
+        Self(PhantomData)
+    }
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        os::ahead(false);
+    }
+}
+
+#[cfg(windows)]
+mod os {
+    use std::{ffi::c_void, mem, ptr};
+    use winapi::um::{
+        libloaderapi::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+        processthreadsapi::{GetCurrentProcess, GetCurrentThread, SetThreadPriority},
+        winbase::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL},
+    };
+
+    // ProcessPowerThrottling and its values, as in processthreadsapi.h
+    const POWER_THROTTLING: i32 = 4;
+    const EXECUTION_SPEED: u32 = 0x1;
+    const IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+    #[repr(C)]
+    struct PowerThrottling {
+        version: u32,
+        control: u32,
+        state: u32,
+    }
+
+    /// A function of a Windows library, or None where this Windows does not have it.
+    fn find(library: &str, name: &[u8]) -> Option<*const c_void> {
+        debug_assert!(name.ends_with(b"\0"));
+        let library: Vec<u16> = library.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let library =
+                LoadLibraryExW(library.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if library.is_null() {
+                return None;
+            }
+            let f = GetProcAddress(library, name.as_ptr() as _) as *const c_void;
+            (!f.is_null()).then_some(f)
+        }
+    }
+
+    pub fn short_waits(on: bool) {
+        type Period = unsafe extern "system" fn(u32) -> u32;
+        let name: &[u8] = if on { b"timeBeginPeriod\0" } else { b"timeEndPeriod\0" };
+        if let Some(f) = find("winmm.dll", name) {
+            let f: Period = unsafe { mem::transmute(f) };
+            unsafe { f(1) };
+        }
+        // Not to be slowed down to save power either. The timer part exists since Windows 11; an
+        // older one refuses the whole request, so the rest is then asked for alone.
+        type Set = unsafe extern "system" fn(*mut c_void, i32, *const c_void, u32) -> i32;
+        if let Some(f) = find("kernel32.dll", b"SetProcessInformation\0") {
+            let f: Set = unsafe { mem::transmute(f) };
+            for control in [EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION, EXECUTION_SPEED] {
+                let request = PowerThrottling {
+                    version: 1,
+                    control: if on { control } else { 0 },
+                    state: 0,
+                };
+                let done = unsafe {
+                    f(
+                        GetCurrentProcess() as _,
+                        POWER_THROTTLING,
+                        &request as *const _ as _,
+                        mem::size_of::<PowerThrottling>() as _,
+                    )
+                };
+                if done != 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn ahead(on: bool) {
+        let priority = if on {
+            THREAD_PRIORITY_ABOVE_NORMAL
+        } else {
+            THREAD_PRIORITY_NORMAL
+        };
+        unsafe { SetThreadPriority(GetCurrentThread(), priority as _) };
+    }
+}
+
+#[cfg(not(windows))]
+mod os {
+    pub fn short_waits(_on: bool) {}
+    pub fn ahead(_on: bool) {}
+}
+
+/// When to take the next picture. Appointments follow each other in even steps; being late once
+/// does not move the later ones, being late by a whole step or more starts anew.
+#[derive(Default)]
+pub struct Pace {
+    due: Option<Instant>,
+}
+
+impl Pace {
+    /// Sleeps until the next picture is due. `begun`: when work on the last one began.
+    pub fn wait(&mut self, begun: Instant, step: Duration) {
+        if let Some(pause) = self.pause(begun, step, Instant::now()) {
+            std::thread::sleep(pause);
+        }
+    }
+
+    fn pause(&mut self, begun: Instant, step: Duration, now: Instant) -> Option<Duration> {
+        let due = self.due.unwrap_or(begun) + step;
+        let late = now.saturating_duration_since(due);
+        self.due = Some(if late >= step { now } else { due });
+        (due > now).then(|| due - now)
+    }
+}
+
+/// How much of the usual amount of data one picture may have.
+///
+/// A graphics chip is given a data rate and shares it out as if there were always 30 pictures a
+/// second. At 60 it would send twice as much, which a line that is just wide enough turns into
+/// delay. So during a movement with more than 30 pictures a second each one gets less, and the
+/// full amount again as soon as the screen rests: that is when text is read.
+pub struct Share {
+    now: f32,
+    changed: Option<Instant>,
+    last: Option<Instant>,
+    close: u32,
+    gap: f32,
+}
+
+impl Default for Share {
+    fn default() -> Self {
+        Self {
+            now: 1.0,
+            changed: None,
+            last: None,
+            close: 0,
+            gap: 0.0,
+        }
+    }
+}
+
+impl Share {
+    const RATE: f32 = 30.0; // pictures a second a graphics chip reckons with
+    const CLOSE: f32 = 60.0; // ms: pictures closer together than this belong to one movement
+    const REST: Duration = Duration::from_millis(150);
+
+    pub fn part(&self) -> f32 {
+        self.now
+    }
+
+    /// A new picture went out.
+    pub fn picture(&mut self, at: Instant) {
+        let gap = self.last.replace(at).map(|last| ms(at.saturating_duration_since(last)));
+        match gap {
+            Some(gap) if gap < Self::CLOSE => {
+                self.close += 1;
+                // the average at first, later mostly the last ones
+                self.gap += (gap - self.gap) * (1.0 / self.close as f32).max(0.12);
+            }
+            _ => {
+                self.close = 0;
+                self.set(1.0, at);
+                return;
+            }
+        }
+        if self.close < 4 {
+            return;
+        }
+        let rate = 1000.0 / self.gap.max(1.0);
+        // up to 36 a second is the usual rate with some unevenness
+        let part = if rate < 36.0 { 1.0 } else { Self::RATE / rate };
+        self.set(part.max(0.25), at);
+    }
+
+    /// The screen has not changed.
+    pub fn still(&mut self, at: Instant) {
+        if self
+            .last
+            .map_or(true, |last| at.saturating_duration_since(last) >= Self::REST)
+        {
+            self.close = 0;
+            self.set(1.0, at);
+        }
+    }
+
+    // Every change makes the encoder take a breath, so small ones are left out and the others are
+    // kept apart. Less data is urgent, more is not, except when the screen rests anyway.
+    fn set(&mut self, part: f32, at: Instant) {
+        if (part - self.now).abs() < 0.08 {
+            return;
+        }
+        let apart = if part < self.now {
+            Duration::from_millis(200)
+        } else if self.close == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(1000)
+        };
+        if self
+            .changed
+            .map_or(false, |changed| at.saturating_duration_since(changed) < apart)
+        {
+            return;
+        }
+        self.now = part;
+        self.changed = Some(at);
+    }
+}
+
+/// How long the steps of a picture take.
+pub struct Meter {
+    since: Instant,
+    reports: u32,
+    last: Option<Instant>,
+    pictures: u32,
+    moving: Duration,
+    steps: u32,
+    get: Duration,
+    work: Duration,
+    most: Duration,
+    hand: Duration,
+    recent: VecDeque<f32>,
+    fresh: usize,
+}
+
+impl Default for Meter {
+    fn default() -> Self {
+        Self {
+            since: Instant::now(),
+            reports: 0,
+            last: None,
+            pictures: 0,
+            moving: Duration::ZERO,
+            steps: 0,
+            get: Duration::ZERO,
+            work: Duration::ZERO,
+            most: Duration::ZERO,
+            hand: Duration::ZERO,
+            recent: VecDeque::new(),
+            fresh: 0,
+        }
+    }
+}
+
+impl Meter {
+    const RECENT: usize = 48;
+
+    /// One picture: when it was asked for, when it was there, when it was compressed.
+    pub fn picture(&mut self, asked: Instant, got: Instant, done: Instant) {
+        if let Some(last) = self.last.replace(done) {
+            let gap = done.saturating_duration_since(last);
+            if gap < Duration::from_millis(100) {
+                self.moving += gap;
+                self.steps += 1;
+            }
+        }
+        let work = done.saturating_duration_since(got);
+        self.pictures += 1;
+        self.get += got.saturating_duration_since(asked);
+        self.work += work;
+        self.most = self.most.max(work);
+        if self.recent.len() == Self::RECENT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(ms(work));
+        self.fresh += 1;
+    }
+
+    /// How long it took until the connections had the picture.
+    pub fn handed(&mut self, time: Duration) {
+        self.hand += time;
+    }
+
+    /// The usual time for compressing one picture, in ms: known after 48 pictures, then again
+    /// after every 16.
+    pub fn usual_work(&mut self) -> Option<f32> {
+        if self.recent.len() < Self::RECENT || self.fresh < 16 {
+            return None;
+        }
+        self.fresh = 0;
+        let mut all: Vec<f32> = self.recent.iter().copied().collect();
+        all.sort_by(|a, b| a.total_cmp(b));
+        Some(all[all.len() / 2])
+    }
+
+    /// A line in the log now and then while the picture moves: every ten seconds in the first
+    /// minute, then once a minute.
+    pub fn report(&mut self, wanted: u32, how: impl FnOnce() -> String) {
+        let every = Duration::from_secs(if self.reports < 6 { 10 } else { 60 });
+        if self.since.elapsed() < every {
+            return;
+        }
+        if let Some(line) = self.line(wanted) {
+            log::info!("smooth: {line}, {}", how());
+            self.reports += 1;
+        }
+        *self = Self {
+            reports: self.reports,
+            last: self.last,
+            recent: std::mem::take(&mut self.recent),
+            fresh: self.fresh,
+            ..Default::default()
+        };
+    }
+
+    fn line(&self, wanted: u32) -> Option<String> {
+        if self.steps < 30 {
+            return None;
+        }
+        let each = |sum: Duration| ms(sum) / self.pictures.max(1) as f32;
+        Some(format!(
+            "{:.1} of {wanted} pictures a second while moving; ms for one: get {:.1}, compress {:.1} (most {:.1}), hand on {:.1}",
+            self.steps as f32 * 1000.0 / ms(self.moving).max(1.0),
+            each(self.get),
+            each(self.work),
+            ms(self.most),
+            each(self.hand),
+        ))
+    }
+}
+
+/// H265 needs fewer bytes than H264, but some graphics chips (older ones from Intel above all) are
+/// so slow with it that the picture stutters. Which one is right for this computer is found out by
+/// trying, once: when H265 turns out to be too slow for the frame rate, H264 is used, and H265
+/// again if that was no faster. Only where the choice is left to the program ("Auto").
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Judge {
+    Open,
+    Trying(f32), // H264, while H265 took this many ms
+    Settled,
+}
+
+static JUDGE: Mutex<Judge> = Mutex::new(Judge::Open);
+
+/// `work`: the usual time for one picture with `codec` on the graphics chip, in ms.
+/// Returns whether H265 is to count as too slow, when that has changed.
+pub fn judge(codec: CodecFormat, wanted: u32, work: f32) -> Option<bool> {
+    let mut judge = JUDGE.lock().unwrap();
+    let (next, slow) = judge.next(codec, wanted, work);
+    if next != *judge {
+        log::info!("smooth: {codec:?} takes {work:.1} ms for one picture: {next:?}");
+        *judge = next;
+    }
+    slow
+}
+
+impl Judge {
+    fn next(self, codec: CodecFormat, wanted: u32, work: f32) -> (Self, Option<bool>) {
+        // the rest of the time is for taking the picture and for unevenness
+        let budget = 0.8 * 1000.0 / wanted.max(1) as f32;
+        match (self, codec) {
+            (Judge::Open, CodecFormat::H265) if wanted > 40 && work > budget => {
+                (Judge::Trying(work), Some(true))
+            }
+            (Judge::Trying(h265), CodecFormat::H264) => {
+                (Judge::Settled, (work > h265 * 0.85).then_some(false))
+            }
+            _ => (self, None),
+        }
+    }
+}
+
+fn ms(time: Duration) -> f32 {
+    time.as_secs_f32() * 1000.0
+}
+''',
+    "res/zy_encoder.py": r'''#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""ZyDesk: makes the encoders of Intel graphics chips faster.
+
+Called by build.py before the program is compiled. The library behind the hardware encoders
+(hwcodec, a dependency that cargo downloads in the version Cargo.lock names) gives Intel's encoders
+no advice about speed. They then work the thorough way, which on many laptops takes longer for one
+picture than the screen shows it: 30 pictures a second at most, whatever is asked for.
+
+After this change they are first asked for their "low power" way: it uses only the part of the chip
+that is made for encoding and is several times faster. Older chips have it for H264 only; where it
+is refused, the thorough way is used as before, but with the quickest preset.
+
+It changes the downloaded copy that is about to be compiled, nothing else. Every text to be replaced
+has to be there exactly once, otherwise the build stops. Licence: as the library itself.
+"""
+import json
+import os
+import subprocess
+import sys
+
+MARK = "ZyDesk"
+
+UTIL_H = "cpp/common/util.h"
+UTIL = "cpp/common/util.cpp"
+VRAM = "cpp/ffmpeg_vram/ffmpeg_vram_encode.cpp"
+RAM = "cpp/ffmpeg_ram/ffmpeg_ram_encode.cpp"
+
+CHANGES = [
+    (UTIL_H, """bool set_others(void *priv_data, const std::string &name);
+""", """bool set_others(void *priv_data, const std::string &name);
+bool zy_is_intel(const std::string &name);
+void zy_set_speed(void *priv_data, const std::string &name, bool low_power);
+"""),
+    (UTIL, """bool change_bit_rate(AVCodecContext *c, const std::string &name, int kbs) {
+""", """bool zy_is_intel(const std::string &name) {
+  return name.find("_qsv") != std::string::npos;
+}
+
+// ZyDesk: "low power" uses only the part of an Intel chip that is made for encoding. The other way
+// also needs its 3D part and takes several times as long, so it gets the quickest preset. H265 gets
+// that in any case: some drivers accept "low power" for it without having it.
+void zy_set_speed(void *priv_data, const std::string &name, bool low_power) {
+  int ret;
+  if (!zy_is_intel(name))
+    return;
+  if (low_power && (ret = av_opt_set_int(priv_data, "low_power", 1, 0)) < 0) {
+    LOG_ERROR(std::string("qsv set low_power failed, ret = ") + av_err2str(ret));
+  }
+  if ((!low_power || name.find("hevc") != std::string::npos) &&
+      (ret = av_opt_set(priv_data, "preset", "veryfast", 0)) < 0) {
+    LOG_ERROR(std::string("qsv set preset failed, ret = ") + av_err2str(ret));
+  }
+}
+
+bool change_bit_rate(AVCodecContext *c, const std::string &name, int kbs) {
+"""),
+    (VRAM, """  int32_t gop_;
+
+  const int align_ = 0;
+""", """  int32_t gop_;
+  bool low_power_ = true; // ZyDesk: see util_encode::zy_set_speed
+
+  const int align_ = 0;
+"""),
+    (VRAM, """    util_encode::set_others(c_->priv_data, encoder_->name_);
+
+    hw_device_ctx_ = av_hwdevice_ctx_alloc(encoder_->device_type_);
+""", """    util_encode::set_others(c_->priv_data, encoder_->name_);
+    util_encode::zy_set_speed(c_->priv_data, encoder_->name_, low_power_);
+
+    hw_device_ctx_ = av_hwdevice_ctx_alloc(encoder_->device_type_);
+"""),
+    (VRAM, """  try {
+    std::unique_ptr<FFmpegVRamEncoder, decltype(&ffmpeg_vram_destroy_encoder)> encoder(
+        new FFmpegVRamEncoder(handle, luid, dataFormat, width,
+                              height, kbs, framerate, gop),
+        ffmpeg_vram_destroy_encoder);
+    if (encoder) {
+      if (encoder->init()) {
+        return encoder.release();
+      }
+    }
+  } catch (const std::exception &e) {
+""", """  try {
+    // ZyDesk: Intel's encoders are tried the fast way first.
+    for (bool low_power : {true, false}) {
+      std::unique_ptr<FFmpegVRamEncoder, decltype(&ffmpeg_vram_destroy_encoder)> encoder(
+          new FFmpegVRamEncoder(handle, luid, dataFormat, width,
+                                height, kbs, framerate, gop),
+          ffmpeg_vram_destroy_encoder);
+      encoder->low_power_ = low_power;
+      const bool ready = encoder->init();
+      const bool intel = encoder->encoder_ &&
+                         util_encode::zy_is_intel(encoder->encoder_->name_);
+      if (intel) {
+        LOG_INFO(encoder->encoder_->name_ + (low_power ? ", low power: " : ", quickest preset: ") +
+                 (ready ? "ready" : "not possible"));
+      }
+      if (ready) {
+        return encoder.release();
+      }
+      if (!intel) {
+        break;
+      }
+    }
+  } catch (const std::exception &e) {
+"""),
+    (RAM, """  int gpu_ = 0;
+  RamEncodeCallback callback_ = NULL;
+""", """  int gpu_ = 0;
+  bool low_power_ = true; // ZyDesk: see util_encode::zy_set_speed
+  RamEncodeCallback callback_ = NULL;
+"""),
+    (RAM, """    util_encode::set_others(c_->priv_data, name_);
+""", """    util_encode::set_others(c_->priv_data, name_);
+    util_encode::zy_set_speed(c_->priv_data, name_, low_power_);
+"""),
+    (RAM, """extern "C" FFmpegRamEncoder *
+ffmpeg_ram_new_encoder(const char *name, const char *mc_name, int width,
+                       int height, int pixfmt, int align, int fps, int gop,
+                       int rc, int quality, int kbs, int q, int thread_count,
+                       int gpu, int *linesize, int *offset, int *length,
+                       RamEncodeCallback callback) {
+  FFmpegRamEncoder *encoder = NULL;
+""", """static FFmpegRamEncoder *
+zy_new_ram_encoder(bool low_power, const char *name, const char *mc_name, int width,
+                   int height, int pixfmt, int align, int fps, int gop,
+                   int rc, int quality, int kbs, int q, int thread_count,
+                   int gpu, int *linesize, int *offset, int *length,
+                   RamEncodeCallback callback) {
+  FFmpegRamEncoder *encoder = NULL;
+"""),
+    (RAM, """                                   gpu, callback);
+    if (encoder) {
+      if (encoder->init(linesize, offset, length)) {
+""", """                                   gpu, callback);
+    if (encoder) {
+      encoder->low_power_ = low_power;
+      if (encoder->init(linesize, offset, length)) {
+"""),
+    (RAM, """extern "C" int ffmpeg_ram_encode(FFmpegRamEncoder *encoder, const uint8_t *data,
+""", """// ZyDesk: Intel's encoders are tried the fast way first.
+extern "C" FFmpegRamEncoder *
+ffmpeg_ram_new_encoder(const char *name, const char *mc_name, int width,
+                       int height, int pixfmt, int align, int fps, int gop,
+                       int rc, int quality, int kbs, int q, int thread_count,
+                       int gpu, int *linesize, int *offset, int *length,
+                       RamEncodeCallback callback) {
+  const bool intel = util_encode::zy_is_intel(name);
+  for (bool low_power : {true, false}) {
+    FFmpegRamEncoder *encoder = zy_new_ram_encoder(
+        low_power, name, mc_name, width, height, pixfmt, align, fps, gop, rc, quality, kbs, q,
+        thread_count, gpu, linesize, offset, length, callback);
+    if (intel) {
+      LOG_INFO(std::string(name) + (low_power ? ", low power: " : ", quickest preset: ") +
+               (encoder ? "ready" : "not possible"));
+    }
+    if (encoder || !intel) {
+      return encoder;
+    }
+  }
+  return NULL;
+}
+
+extern "C" int ffmpeg_ram_encode(FFmpegRamEncoder *encoder, const uint8_t *data,
+"""),
+]
+
+
+def fail(text):
+    print("::error::zy_encoder.py: " + text)
+    sys.exit(1)
+
+
+def library():
+    """The folder cargo is going to compile the library from."""
+    given = os.environ.get("ZY_HWCODEC_DIR")
+    if given:
+        return given
+    cmd = ["cargo", "metadata", "--format-version", "1", "--locked", "--features", "hwcodec,vram",
+           "--filter-platform", "x86_64-pc-windows-msvc"]
+    done = subprocess.run(cmd, stdout=subprocess.PIPE)
+    if done.returncode != 0:
+        fail("cargo metadata failed")
+    found = [p["manifest_path"] for p in json.loads(done.stdout.decode("utf-8"))["packages"] if p["name"] == "hwcodec"]
+    if len(found) != 1:
+        fail("the library hwcodec was found %d times" % len(found))
+    return os.path.dirname(found[0])
+
+
+def main():
+    root = library()
+    texts = {}
+    for path, old, new in CHANGES:
+        full = os.path.join(root, *path.split("/"))
+        if path not in texts:
+            if not os.path.isfile(full):
+                fail(path + ": not there")
+            with open(full, "rb") as f:
+                data = f.read()
+            text = data.decode("utf-8")
+            texts[path] = [text.replace("\r\n", "\n"), "\r\n" in text]
+            if MARK in text:
+                print("hwcodec: already changed")
+                return
+        n = texts[path][0].count(old)
+        if n != 1:
+            fail("%s: a text to be replaced is there %d times: %r" % (path, n, old[:70]))
+        texts[path][0] = texts[path][0].replace(old, new)
+    for path, (text, crlf) in texts.items():
+        with open(os.path.join(root, *path.split("/")), "wb") as f:
+            f.write((text.replace("\n", "\r\n") if crlf else text).encode("utf-8"))
+    print("hwcodec: %d changes in %d files" % (len(CHANGES), len(texts)))
+
+
+if __name__ == "__main__":
+    main()
+''',
 }
 
 CN_ANCHOR = "    ].iter().cloned().collect();\n"
@@ -7018,7 +8428,11 @@ def main():
 
     # 先在内存里把所有改动都做完；全部成功才写回文件，中途出错就一个文件都不动
     files = {}
+    no_hbb = not os.path.isfile(os.path.join(ROOT, HBB_DIR, "Cargo.toml"))
     for path, what, old, new, count in PATCHES:
+        if no_hbb and path.startswith(HBB_DIR + "/"):
+            print(f"{path}: {what}（这次没有下载这个子仓库，跳过）")
+            continue
         if path not in files:
             if not os.path.isfile(os.path.join(ROOT, path)):
                 fail(f"{path}: 找不到这个文件")
@@ -7090,6 +8504,7 @@ def main():
     for path, (text, crlf) in files.items():
         write(path, text, crlf)
     for path, text in NEW_FILES.items():
+        os.makedirs(os.path.dirname(os.path.join(ROOT, path)), exist_ok=True)
         write(path, text, False)
         print(f"{path}: 新文件")
     for full, data in binaries:
