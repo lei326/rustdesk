@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 改动脚本（版本 10）。
+"""ZyDesk 改动脚本（版本 11）。
 
 编译时由 my-windows-build.yml 调用，直接修改官方源码：
   1. 主色从蓝色改成青绿色
@@ -83,12 +83,10 @@
      并在系统的权限确认窗口里点“是”，打开就能改。
      想给设置加一道锁的用户，可以在 设置 -> 安全 里勾“使用 PIN 码保护设置”：
      设了 PIN 码以后，这两页（以及主界面上的安全密码）要先输入 PIN 码才能改。
-     另一道保护没有动：电脑正被别人远程控制时，设置页整页不能操作
-     （除非在权限里打开了“允许远程修改配置”或选了“完全访问”）
  27. （版本 9）安全密码直接在主界面上设置、修改、删除，不再跳到设置页：
      “本设备”里临时密码下面多一栏“安全密码”，显示“已设置 / 未设置”，右边是“设置 / 修改”按钮。
      原来只接受临时密码的，设好安全密码后自动改成两种密码都接受。
-     和设置页一样：电脑正被别人远程控制时不能改（会提示），设了 PIN 码的先问 PIN 码
+     和设置页一样，设了 PIN 码的先问 PIN 码
  28. （版本 10）距离远、会丢包的线路（比如国内和欧洲之间）也要流畅：
      - 新文件 src/zy_link.rs：走 UDP 传输时，由软件自己决定什么时候发、哪些要补发；
        线路会丢包时，顺带多发少量“修复包”，丢了的数据大多不用重新要就能还原。
@@ -100,6 +98,14 @@
        “启用 UDP 传输”关闭后，从本机发起的和连到本机的远程连接都只用 TCP
      - 两种方式都能连上时：距离远的优先用 UDP，能直连的优先直连
      和旧版本互相连接不受影响
+ 29. （版本 11）电脑正被远程控制时，它自己的 ZyDesk 窗口不再变灰、不再锁住：
+     - 主界面、设置页、连接提示小窗里的聊天栏，远程的人都能照常操作（包括设置安全密码）；
+       设置 -> 安全 里的“允许远程修改配置”没有用处了，去掉。
+       想给设置加一道锁的用户，用第 26 条的 PIN 码
+     - 正被远程控制时，关掉“允许远程本设备”、在设置里暂停“远程服务”、右下角图标点“退出”，
+       都先说明后果再问一句：这三样一关，连接马上断开，要有人到那台电脑跟前才能重新打开
+     - 没有动的：连接提示小窗里的“接受”和各项权限按钮，仍然只认那台电脑自己的鼠标
+       （远程的人不能替对方同意连接；那里本来就不变灰）
 
 每一处都是“找到原文 -> 换成新文”。原文找不到、或者次数不对时，脚本会报错停下，
 不会编出改了一半的东西。它只改这次编译用的临时副本，不改仓库里的源码。
@@ -121,7 +127,7 @@ import os
 import re
 import sys
 
-UI_VERSION = "10"
+UI_VERSION = "11"
 
 ROOT = os.environ.get("ZY_ROOT", ".")
 
@@ -762,6 +768,9 @@ patch(HOME, "主界面：新布局的代码", r"""  buildRightPane(BuildContext 
               Obx(() => Switch(
                     value: !svcStopped.value,
                     onChanged: (bool v) async {
+                      if (!v && !await zyConfirmWhileControlled()) {
+                        return;
+                      }
                       if (isWindows) {
                         // Wait for the option to be stored, so the switch
                         // follows at once instead of at the next refresh.
@@ -1631,16 +1640,9 @@ patch(SETTING, "主界面上设置安全密码用的入口（设了 PIN 码时�
   String label,
   Function() onUnlock,
 ) {
-""", r"""/// ZyDesk: set, change or remove the permanent password from the home page.
-/// The same two guards as on the settings pages: not while this computer is
-/// being controlled (unless remote configuration is allowed), and only after
-/// the unlock PIN when the settings are protected by one.
+""", r"""/// ZyDesk: set, change or remove the permanent password from the home page. As on
+/// the settings pages, the unlock PIN is asked for first when one is set.
 Future<void> zySetPermanentPassword(VoidCallback? notEmptyCallback) async {
-  if (stateGlobal.videoConnCount.value > 0 && await canBeBlocked()) {
-    showToast(translate(
-        'The permanent password cannot be changed while this computer is being controlled'));
-    return;
-  }
   if (zySettingsLockedByPin()) {
     checkUnlockPinDialog(bind.mainGetUnlockPin(), () {
       setPasswordDialog(notEmptyCallback: notEmptyCallback);
@@ -1831,18 +1833,20 @@ patch(RS_TRAY, "右下角菜单：“退出”不再卸载后台服务", r"""   
                         .unwrap()
                         .as_mut()
                         .map(|t| t.set_visible(true));
-""", r"""                    // ZyDesk: "Quit". Take the icon away first, then pause being
-                    // controlled and close the windows. The background service stays
-                    // installed, so no administrator prompt is needed.
+""", r"""                    // ZyDesk: "Quit" (carried out at the end of this function). While
+                    // someone is connected, say what happens and ask first. The question
+                    // has a thread of its own: a dialog inside the event loop blocks it.
                     #[cfg(windows)]
-                    {
-                        let _ = _tray_icon
-                            .lock()
-                            .unwrap()
-                            .as_mut()
-                            .map(|t| t.set_visible(false));
-                        zy_quit();
-                        *control_flow = ControlFlow::Exit;
+                    if zy_sessions == 0 {
+                        zy_quit_sender.send(true).ok();
+                    } else if !zy_asking {
+                        zy_asking = true;
+                        let sender = zy_quit_sender.clone();
+                        std::thread::spawn(move || {
+                            sender
+                                .send(crate::platform::windows::zy_confirm_quit())
+                                .ok();
+                        });
                     }
                     #[cfg(not(windows))]
                     if !crate::platform::uninstall_service(false, false) {
@@ -2587,6 +2591,29 @@ pub fn zy_warning_box(text: &str) {
             MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
         );
     }
+}
+
+/// ZyDesk: "Quit" in the tray menu while someone is connected: say what happens, and
+/// ask. Waits for the answer: true when the program should quit; "No" is preselected.
+pub fn zy_confirm_quit() -> bool {
+    let text = wide_string(&format!(
+        "{}\n\n{}",
+        crate::lang::translate(
+            "This computer is being controlled remotely. If you quit, the connection ends at once, and the computer cannot be controlled again until this program is opened on it."
+                .to_owned()
+        ),
+        crate::lang::translate("Are you sure you want to quit?".to_owned()),
+    ));
+    let caption = wide_string(&crate::get_app_name());
+    let answer = unsafe {
+        MessageBoxW(
+            null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
+        )
+    };
+    answer == IDYES
 }
 
 /// ZyDesk: `--uninstall` the way people meet it (the Start menu, "Apps" in the Windows
@@ -4775,6 +4802,145 @@ patch(COMMON, "连接方式的说明：经过中继时，两段各走各的，�
   }
 """)
 
+# ---------------------------------------------------------------- 9i. 正被远程控制时，本机的窗口不锁住（版本 11）
+
+patch(COMMON, "正被远程控制时，主界面和设置页不再变灰、不再锁住", r"""Future<bool> canBeBlocked() async {
+  if (isWeb) {
+    // Web can only act as a controller, never as a controlled side,
+    // so it should never be blocked by a remote session.
+    return false;
+  }
+  // First check control permission
+  final controlPermission = await bind.mainGetCommon(
+      key: "is-remote-modify-enabled-by-control-permissions");
+  if (controlPermission == "true") {
+    return false;
+  } else if (controlPermission == "false") {
+    return true;
+  }
+
+  // Check local settings
+  var accessMode = await bind.mainGetOption(key: kOptionAccessMode);
+  var isCustomAccessMode = accessMode != 'full' && accessMode != 'view';
+  var option = option2bool(kOptionAllowRemoteConfigModification,
+      await bind.mainGetOption(key: kOptionAllowRemoteConfigModification));
+  return accessMode == 'view' || (isCustomAccessMode && !option);
+}
+""", r"""/// ZyDesk: while this computer is being controlled, its own main window (the home
+/// page and the settings) stays usable: it is neither locked nor greyed out. Who
+/// wants the settings protected sets an unlock PIN.
+Future<bool> canBeBlocked() async => false;
+
+/// ZyDesk: asked before remote access is switched off while someone is controlling
+/// this computer. It may be that very person who clicked, and then nobody is here to
+/// switch it on again. True: go ahead.
+Future<bool> zyConfirmWhileControlled() async {
+  if (stateGlobal.videoConnCount.value == 0) {
+    return true;
+  }
+  final res = await gFFI.dialogManager.show<bool>((setState, close, context) {
+    return CustomAlertDialog(
+      title: Text(
+        translate('Turn off remote access'),
+        style: const TextStyle(fontSize: 21),
+      ),
+      contentBoxConstraints: const BoxConstraints(maxWidth: 420),
+      content: Text(translate(
+          'This computer is being controlled remotely. If you turn this off, the connection ends at once, and the computer cannot be controlled again until this is turned back on at the computer itself.')),
+      actions: [
+        dialogButton('Cancel', isOutline: true, onPressed: () => close(false)),
+        dialogButton('Turn off', onPressed: () => close(true)),
+      ],
+      onCancel: () => close(false),
+    );
+  });
+  return res == true;
+}
+""")
+
+patch(SETTING, "设置 -> 常规：正被远程控制时，暂停“远程服务”先问一句", r"""          () async {
+            serviceBtnEnabled.value = false;
+            await start_service(serviceStop.value);
+""", r"""          () async {
+            // ZyDesk: as the switch on the home page.
+            if (!serviceStop.value && !await zyConfirmWhileControlled()) {
+              return;
+            }
+            serviceBtnEnabled.value = false;
+            await start_service(serviceStop.value);
+""")
+
+patch(SETTING, "设置 -> 安全：去掉没有用处了的“允许远程修改配置”", r"""            _OptionCheckBox(context, 'Enable remote configuration modification',
+                kOptionAllowRemoteConfigModification,
+                enabled: enabled, fakeValue: fakeValue),
+""", "")
+
+patch(CMPAGE, "连接提示小窗：聊天栏不再变灰（一）", r"""  final RxBool _sidePageBlock = false.obs;
+""", "")
+patch(CMPAGE, "连接提示小窗：聊天栏不再变灰（二）", r"""        shouldBeBlocked(_sidePageBlock, null);
+""", "")
+patch(CMPAGE, "连接提示小窗：聊天栏不再变灰（三）", r"""                                child: allowRemoteCMModification()
+                                    ? buildSidePage()
+                                    : buildRemoteBlock(
+                                        child: buildSidePage(),
+                                        block: _sidePageBlock,
+                                        mask: true),
+""", r"""                                // ZyDesk: not locked or greyed out while this
+                                // computer is being controlled.
+                                child: buildSidePage(),
+""")
+
+patch(RS_TRAY, "右下角图标：记住现在有几个人连着（一）", r"""    #[cfg(windows)]
+    let mut last_click = std::time::Instant::now();
+""", r"""    #[cfg(windows)]
+    let mut last_click = std::time::Instant::now();
+    // ZyDesk: for "Quit": how many sessions control this computer right now, whether
+    // the question is on the screen, and the answer.
+    #[cfg(windows)]
+    let (mut zy_sessions, mut zy_asking) = (0, false);
+    #[cfg(windows)]
+    let (zy_quit_sender, zy_quit_receiver) = std::sync::mpsc::channel::<bool>();
+""")
+patch(RS_TRAY, "右下角图标：记住现在有几个人连着（二），确认过的“退出”在这里执行", r"""                Data::ControlledSessionCount(count) => {
+                    _tray_icon
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .map(|t| t.set_tooltip(Some(tooltip(count))));
+                }
+                _ => {}
+            }
+        }
+""", r"""                Data::ControlledSessionCount(count) => {
+                    zy_sessions = count;
+                    _tray_icon
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .map(|t| t.set_tooltip(Some(tooltip(count))));
+                }
+                _ => {}
+            }
+        }
+
+        // ZyDesk: "Quit". Take the icon away first, then pause being controlled and close
+        // the windows. The background service stays installed, so no administrator prompt
+        // is needed.
+        #[cfg(windows)]
+        if let Ok(quit) = zy_quit_receiver.try_recv() {
+            zy_asking = false;
+            if quit {
+                let _ = _tray_icon
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .map(|t| t.set_visible(false));
+                zy_quit();
+                *control_flow = ControlFlow::Exit;
+            }
+        }
+""")
+
 
 # ---------------------------------------------------------------- 10. 中文翻译
 
@@ -4794,7 +4960,11 @@ CN_NEW = [
     ("Modify", "修改"),
     ("Already set", "已设置"),
     ("Not set", "未设置"),
-    ("The permanent password cannot be changed while this computer is being controlled", "本设备正在被远程控制，暂时无法修改安全密码"),
+    ("Turn off remote access", "关闭远程访问"),
+    ("This computer is being controlled remotely. If you turn this off, the connection ends at once, and the computer cannot be controlled again until this is turned back on at the computer itself.", "本设备正在被远程控制。关闭后，当前连接将立即断开，且需在本设备上重新开启后才能再次远程连接。"),
+    ("Turn off", "关闭"),
+    ("This computer is being controlled remotely. If you quit, the connection ends at once, and the computer cannot be controlled again until this program is opened on it.", "本设备正在被远程控制。退出后，当前连接将立即断开，且需在本设备上重新打开本软件后才能再次远程连接。"),
+    ("Are you sure you want to quit?", "确定要退出吗？"),
     ("Keeps the picture smooth over long distances or unstable networks. When off, only TCP is used.", "距离较远或网络不稳定时，画面更流畅。关闭后仅使用 TCP。"),
     ("Takes effect only when UDP is enabled.", "仅在启用 UDP 传输时生效。"),
     ("Show", "显示"),
