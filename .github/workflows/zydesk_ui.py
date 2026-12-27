@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 改动脚本（版本 8）。
+"""ZyDesk 改动脚本（版本 10）。
 
 编译时由 my-windows-build.yml 调用，直接修改官方源码：
   1. 主色从蓝色改成青绿色
@@ -69,8 +69,8 @@
  21. （版本 7）文字再过一遍：统一称呼“您”，“提权 / UAC / 打洞”等说法换成普通用户看得懂的话
  22. （版本 8）当前服务器用不了的几项，在 ZY_LOCK_SERVER=1 的版本里一并不显示：
      - 设置 -> 安全 里的“更改设备代码”（开源版服务器不支持，点了只会提示“服务器暂不支持”）
-     - 设置 -> 常规 -> 其他 里的“启用 UDP 直连”“启用 IPv6 直连”“启用 WebRTC 直连”
-       （开源版服务器不转发这三种直连需要的信息，开不开都一样）
+     - 设置 -> 常规 -> 其他 里的“启用 WebRTC 直连”（服务器不转发它需要的信息，开不开都一样。
+       UDP 和 IPv6 直连从版本 10 起可以用了，见第 28 条）
      - 设置 -> 安全 -> 双重认证 里的“Telegram 机器人”（要直接访问 Telegram）
      设备卡片右键菜单里的“WOL”翻译成“局域网唤醒”
  23. （版本 8）设置 -> 常规 -> 其他 里重新提供“自动更新”这个选项（默认不勾，和官方一样）。
@@ -79,6 +79,27 @@
  24. （版本 8）安装包解压时留在 %LOCALAPPDATA% 下的那个文件夹，装好以后会自动清掉：
      没有程序正在从里面运行、并且安装包最近 10 分钟没有被用过，才会清
  25. （版本 8）“关于”页可以显示“官方网站”链接（环境变量 ZY_WEBSITE；不给就不显示）
+ 26. （版本 9）设置 -> 安全、设置 -> 网络 这两页不再先要点“解锁安全设置 / 解锁网络设置”
+     并在系统的权限确认窗口里点“是”，打开就能改。
+     想给设置加一道锁的用户，可以在 设置 -> 安全 里勾“使用 PIN 码保护设置”：
+     设了 PIN 码以后，这两页（以及主界面上的安全密码）要先输入 PIN 码才能改。
+     另一道保护没有动：电脑正被别人远程控制时，设置页整页不能操作
+     （除非在权限里打开了“允许远程修改配置”或选了“完全访问”）
+ 27. （版本 9）安全密码直接在主界面上设置、修改、删除，不再跳到设置页：
+     “本设备”里临时密码下面多一栏“安全密码”，显示“已设置 / 未设置”，右边是“设置 / 修改”按钮。
+     原来只接受临时密码的，设好安全密码后自动改成两种密码都接受。
+     和设置页一样：电脑正被别人远程控制时不能改（会提示），设了 PIN 码的先问 PIN 码
+ 28. （版本 10）距离远、会丢包的线路（比如国内和欧洲之间）也要流畅：
+     - 新文件 src/zy_link.rs：走 UDP 传输时，由软件自己决定什么时候发、哪些要补发；
+       线路会丢包时，顺带多发少量“修复包”，丢了的数据大多不用重新要就能还原。
+       线路窄的时候会自己放慢，不会把几秒钟的画面堆在路上
+     - 新文件 src/zy_relay.rs：到中继服务器的连接。线路短的照旧用 TCP；
+       线路长的（连上要 80 毫秒以上）同时试 UDP，通了就用 UDP，不通自动用 TCP
+     - UDP 直连、IPv6 直连默认打开（需要配套的服务器程序，见 zydesk_server.py；
+       服务器还是旧的也没关系，会自动用原来的方式），并在 设置 -> 常规 -> 其他 里给出开关。
+       “启用 UDP 传输”关闭后，从本机发起的和连到本机的远程连接都只用 TCP
+     - 两种方式都能连上时：距离远的优先用 UDP，能直连的优先直连
+     和旧版本互相连接不受影响
 
 每一处都是“找到原文 -> 换成新文”。原文找不到、或者次数不对时，脚本会报错停下，
 不会编出改了一半的东西。它只改这次编译用的临时副本，不改仓库里的源码。
@@ -100,7 +121,7 @@ import os
 import re
 import sys
 
-UI_VERSION = "8"
+UI_VERSION = "10"
 
 ROOT = os.environ.get("ZY_ROOT", ".")
 
@@ -131,6 +152,11 @@ PEERSVIEW = "flutter/lib/common/widgets/peers_view.dart"
 RUNNER = "flutter/windows/runner/main.cpp"
 TABPAGE = "flutter/lib/desktop/pages/desktop_tab_page.dart"
 RS_FFI = "src/flutter_ffi.rs"
+RS_CLIENT = "src/client.rs"
+RS_SERVER = "src/server.rs"
+RS_KCP = "src/kcp_stream.rs"
+RS_LIB = "src/lib.rs"
+RS_MEDIATOR = "src/rendezvous_mediator.rs"
 PK_UI = "libs/portable/src/ui.rs"
 PK_LABEL = "libs/portable/src/res/label.png"
 
@@ -206,6 +232,8 @@ patch(HOME, "主界面：新增状态变量", r"""  bool isCardClosed = false;
   // The home page that is on screen, for DesktopHomePage.zyShowSettings().
   static _DesktopHomePageState? _zyCurrent;
   final RxBool _zyShowPwd = false.obs;
+  // ZyDesk: counts the once-a-second refreshes (see initState).
+  int _zyPermTick = 0;
   // ZyDesk: "new version" popup, shown once per start.
   Worker? _zyUpdateWorker;
   bool _zyUpdatePrompted = false;
@@ -224,6 +252,30 @@ patch(HOME, "主界面：启动时留意有没有新版本", r"""    super.initS
       _zyPromptUpdate(stateGlobal.updateUrl.value);
     });
     _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
+""")
+
+patch(HOME, "主界面：每 5 秒看一次有没有设置安全密码", r"""    _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
+      await gFFI.serverModel.fetchID();
+""", r"""    _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
+      await gFFI.serverModel.fetchID();
+      // ZyDesk: the home page shows whether a permanent password is set. It can
+      // also be set or removed in Settings, so look again every five seconds.
+      // Not awaited: the rest of this refresh must not wait for it.
+      if (_zyPermTick++ % 5 == 0) {
+        unawaited(zyRefreshPermanentPasswordSet());
+      }
+""")
+
+patch(HOME, "设置安全密码的窗口关闭后，主界面马上更新“已设置 / 未设置”", r"""      onSubmit: canSubmit ? submit : null,
+      onCancel: close,
+    );
+  });
+}
+""", r"""      onSubmit: canSubmit ? submit : null,
+      onCancel: close,
+    );
+  }).whenComplete(zyRefreshPermanentPasswordSet);
+}
 """)
 
 patch(HOME, "主界面：关闭时停止留意", r"""    _uniLinksSubscription?.cancel();
@@ -633,22 +685,73 @@ patch(HOME, "主界面：新布局的代码", r"""  buildRightPane(BuildContext 
                 }),
             ],
           ),
-          const SizedBox(height: 4),
-          if (!bind.isDisableSettings())
-            Row(
-              children: [
-                Expanded(
-                  child: Text(translate('Permanent password'),
-                      style: const TextStyle(fontSize: 13)),
+          const SizedBox(height: 10),
+          Text(translate('Permanent password'), style: labelStyle),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: Container(
+                  height: 36,
+                  alignment: Alignment.centerLeft,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).colorScheme.background,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Obx(() => Text(
+                        translate(zyPermanentPasswordSet.value
+                            ? 'Already set'
+                            : 'Not set'),
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            fontSize: 14,
+                            color: zyPermanentPasswordSet.value
+                                ? textColor
+                                : textColor?.withOpacity(0.6)),
+                      )),
                 ),
-                TextButton(
-                  onPressed: () {
-                    DesktopSettingPage.switch2page(SettingsTabKey.safety);
+              ),
+              if (!bind.isDisableSettings() &&
+                  !isChangePermanentPasswordDisabled())
+                const SizedBox(width: 6),
+              if (!bind.isDisableSettings() &&
+                  !isChangePermanentPasswordDisabled())
+                InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () async {
+                    // Set, change or remove it right here (no detour through
+                    // the settings page).
+                    await zySetPermanentPassword(() async {
+                      // The password that was just set has to be accepted: if
+                      // only one-time passwords were, accept both kinds.
+                      if (model.verificationMethod == kUseTemporaryPassword) {
+                        await model.setVerificationMethod(kUseBothPasswords);
+                        await model.updatePasswordModel();
+                      }
+                    });
                   },
-                  child: Text(translate('Set')),
+                  child: Container(
+                    height: 36,
+                    alignment: Alignment.center,
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    decoration: BoxDecoration(
+                      border:
+                          Border.all(color: Theme.of(context).dividerColor),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Obx(() => Text(
+                          translate(
+                              zyPermanentPasswordSet.value ? 'Modify' : 'Set'),
+                          style: TextStyle(
+                              fontSize: 13,
+                              color: textColor?.withOpacity(0.85)),
+                        )),
+                  ),
                 ),
-              ],
-            ),
+            ],
+          ),
+          const SizedBox(height: 4),
           Row(
             children: [
               Expanded(
@@ -1512,6 +1615,48 @@ patch(SETTING, "设置页：“自动更新”选项只在已安装的 Windows �
     final showAutoUpdate = isWindows && bind.mainIsInstalled();
 """)
 
+patch(SETTING, "设置 -> 安全：打开就能改，不用先“解锁”（设了 PIN 码的除外）", r"""  bool locked = bind.mainIsInstalled();
+""", r"""  // ZyDesk: no "unlock" step with an administrator prompt. The page is locked
+  // only when the user protects the settings with an unlock PIN.
+  bool locked = zySettingsLockedByPin();
+""")
+
+patch(SETTING, "设置 -> 网络：打开就能改，不用先“解锁”（设了 PIN 码的除外）", r"""  bool locked = !isWeb && bind.mainIsInstalled();
+""", r"""  // ZyDesk: as on the Security page.
+  bool locked = !isWeb && zySettingsLockedByPin();
+""")
+
+patch(SETTING, "主界面上设置安全密码用的入口（设了 PIN 码时先问 PIN 码）", r"""Widget _lock(
+  bool locked,
+  String label,
+  Function() onUnlock,
+) {
+""", r"""/// ZyDesk: set, change or remove the permanent password from the home page.
+/// The same two guards as on the settings pages: not while this computer is
+/// being controlled (unless remote configuration is allowed), and only after
+/// the unlock PIN when the settings are protected by one.
+Future<void> zySetPermanentPassword(VoidCallback? notEmptyCallback) async {
+  if (stateGlobal.videoConnCount.value > 0 && await canBeBlocked()) {
+    showToast(translate(
+        'The permanent password cannot be changed while this computer is being controlled'));
+    return;
+  }
+  if (zySettingsLockedByPin()) {
+    checkUnlockPinDialog(bind.mainGetUnlockPin(), () {
+      setPasswordDialog(notEmptyCallback: notEmptyCallback);
+    });
+  } else {
+    setPasswordDialog(notEmptyCallback: notEmptyCallback);
+  }
+}
+
+Widget _lock(
+  bool locked,
+  String label,
+  Function() onUnlock,
+) {
+""")
+
 # ---------------------------------------------------------------- 7. 检查新版本（界面部分）
 
 patch(COMMON, "改了名字的版本也检查新版本", r"""void checkUpdate() {
@@ -1525,6 +1670,31 @@ const String kZyVersion = '__ZY_VERSION__';
 /// (a built-in switch, turned on in common.rs).
 bool get zyHideUnsupported =>
     bind.mainGetBuildinOption(key: 'zy-hide-unsupported') == 'Y';
+
+/// ZyDesk: the settings can be changed without asking for anything first,
+/// unless the user has chosen to protect them with an unlock PIN (then the
+/// PIN is asked). As in the official code, the PIN exists only in the
+/// installed program.
+bool zySettingsLockedByPin() =>
+    bind.mainIsInstalled() &&
+    !isUnlockPinDisabled() &&
+    bind.mainGetUnlockPin().isNotEmpty;
+
+/// ZyDesk: whether a permanent password is set. The home page shows it.
+final RxBool zyPermanentPasswordSet = false.obs;
+
+/// ZyDesk: ask the background service whether a permanent password is set.
+Future<void> zyRefreshPermanentPasswordSet() async {
+  try {
+    final bool isSet =
+        (await bind.mainGetCommon(key: 'permanent-password-set')) == 'true';
+    if (zyPermanentPasswordSet.value != isSet) {
+      zyPermanentPasswordSet.value = isSet;
+    }
+  } catch (e) {
+    debugPrint('zyRefreshPermanentPasswordSet: $e');
+  }
+}
 
 void checkUpdate() {
   if (!isWeb) {
@@ -4065,9 +4235,9 @@ patch(UPDPROG, "升级：下载进度条换成自己的颜色和粗细", r"""   
 
 # ---------------------------------------------------------------- 9g. 当前服务器用不了的几项；官网链接（版本 8）
 #
-# 这三种直连都要靠服务器把双方的额外信息互相转交；开源版服务器只转交最基本的那几项，
-# 所以开不开都一样（实际走的是 TCP 直连，不通就走中继）。Telegram 机器人要直接访问 Telegram。
-patch(SETTING, "设置页：服务器不转发的三种直连，不显示它们的开关", r"""        _OptionCheckBox(
+# WebRTC 直连要靠服务器把双方的额外信息互相转交，自己的服务器只转交 UDP 和 IPv6 直连需要的（版本 10 起），
+# 所以 WebRTC 开不开都一样。Telegram 机器人要直接访问 Telegram。
+patch(SETTING, "设置页：“启用 UDP 传输”带说明；服务器不转发的 WebRTC 直连，不显示它的开关", r"""        _OptionCheckBox(
           context,
           'Enable UDP hole punching',
           kOptionEnableUdpPunch,
@@ -4081,24 +4251,29 @@ patch(SETTING, "设置页：服务器不转发的三种直连，不显示它们�
         ),
       ],
       if (!incomingOnly) ...webrtcOptions(context),
-""", r"""        // ZyDesk: the next two, and WebRTC below, need a server that passes the
-        // extra connection details on. Not offered when the build says its server
-        // does not.
-        if (!zyHideUnsupported)
-          _OptionCheckBox(
+""", r"""        // ZyDesk: this switch covers UDP to the relay as well (src/zy_relay.rs).
+        Tooltip(
+          message: translate(
+              'Keeps the picture smooth over long distances or unstable networks. When off, only TCP is used.'),
+          child: _OptionCheckBox(
             context,
             'Enable UDP hole punching',
             kOptionEnableUdpPunch,
             isServer: false,
           ),
-        if (!zyHideUnsupported)
-          _OptionCheckBox(
+        ),
+        Tooltip(
+          message: translate('Takes effect only when UDP is enabled.'),
+          child: _OptionCheckBox(
             context,
             'Enable IPv6 P2P connection',
             kOptionEnableIpv6Punch,
             isServer: false,
           ),
+        ),
       ],
+      // ZyDesk: WebRTC needs a server that passes its connection details on.
+      // Not offered when the build says its server does not.
       if (!incomingOnly && !zyHideUnsupported) ...webrtcOptions(context),
 """)
 
@@ -4121,6 +4296,485 @@ patch(SETTING, "“关于”页：有官网地址时显示“官方网站”", r
                       _zyLink(context, 'Open-source notices', () {
 """)
 
+# ---------------------------------------------------------------- 9h. 传输：长距离、会丢包的线路（版本 10）
+#
+# 两个新文件的内容在后面的 NEW_FILES 里；这里是把它们接到原来的代码上。
+# 走 UDP 时用的还是官方的 KCP 库，线上的格式不变，所以和旧版本、官方版本都能互通。
+
+patch(RS_LIB, "两个新文件：长距离抗丢包传输、到中继服务器的连接", r"""mod kcp_stream;
+""", r"""mod kcp_stream;
+mod zy_link;
+mod zy_relay;
+""")
+
+patch(RS_KCP, "直连：发送和重发改由 zy_link 决定（引用）", r"""    config, log,
+    tcp::{DynTcpStream, FramedStream},
+    tokio::{self, net::UdpSocket, sync::mpsc, sync::oneshot},
+    tokio_util, ResultType, Stream,
+};
+use kcp_sys::{
+    endpoint::{ConnId, KcpEndpoint},
+    packet_def::{KcpPacket, KcpPacketHeader},
+    stream,
+};
+use std::{net::SocketAddr, sync::Arc};
+
+pub struct KcpStream {
+    endpoint: KcpEndpoint,
+    conn_id: ConnId,
+    stop_sender: Option<oneshot::Sender<()>>,
+}
+
+const KCP_IO_ERR_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+static KCP_SEND_ERR_LOG: hbb_common::log_throttle::LogThrottle =
+    hbb_common::log_throttle::LogThrottle::new(KCP_IO_ERR_LOG_INTERVAL);
+static KCP_RECV_ERR_LOG: hbb_common::log_throttle::LogThrottle =
+    hbb_common::log_throttle::LogThrottle::new(KCP_IO_ERR_LOG_INTERVAL);
+
+impl KcpStream {
+    // Opt in to KCP's built-in congestion window (nc=0) instead of the pure turbo profile
+    // (nc=1) that has always shipped; see `get_kcp_cc_enabled` for why this is not the default.
+    // Sender-side only, so no wire negotiation is needed and either peer may run either profile.
+    // Requires kcp-sys from the `rustdesk-patches` branch, which wires the config factory into
+    // connection setup (on older revs the factory was stored but never consulted).
+    fn apply_kcp_config(endpoint: &mut KcpEndpoint) {
+        if crate::get_kcp_cc_enabled() {
+            endpoint.set_kcp_config_factory(Box::new(|conv| {
+                let mut config = kcp_sys::ffi_safe::KcpConfig::new_turbo(conv);
+                config.nc = Some(0);
+                config
+            }));
+        }
+    }
+""", r"""    config,
+    tcp::{DynTcpStream, FramedStream},
+    tokio::{self, net::UdpSocket},
+    tokio_util, ResultType, Stream,
+};
+use kcp_sys::{
+    endpoint::{ConnId, KcpEndpoint},
+    packet_def::KcpPacketHeader,
+    stream,
+};
+use std::{net::SocketAddr, sync::Arc};
+
+use crate::zy_link::{self, Link, LinkStream, Net};
+
+pub struct KcpStream {
+    endpoint: KcpEndpoint,
+    conn_id: ConnId,
+    // ZyDesk: moves the datagrams, and decides what is sent when and what is sent again.
+    link: Link,
+}
+
+impl KcpStream {
+    fn apply_kcp_config(endpoint: &mut KcpEndpoint) {
+        endpoint.set_kcp_config_factory(Box::new(zy_link::kcp_config));
+    }
+""")
+
+patch(RS_KCP, "直连：字节流换成 zy_link 的", r"""    fn create_framed(stream: stream::KcpStream, local_addr: Option<SocketAddr>) -> Stream {
+""", r"""    fn create_framed(stream: LinkStream, local_addr: Option<SocketAddr>) -> Stream {
+""")
+
+patch(RS_KCP, "直连（被连接的一方）：不再需要单独的停止信号", r"""        let (stop_sender, stop_receiver) = oneshot::channel();
+        if let Some(packet) = init_packet {
+            if packet.len() >= std::mem::size_of::<KcpPacketHeader>() {
+                input.send(packet.into()).await?;
+            }
+        }
+        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+""", r"""        if let Some(packet) = init_packet {
+            if packet.len() >= std::mem::size_of::<KcpPacketHeader>() {
+                input.send(packet.into()).await?;
+            }
+        }
+        let link = Link::start(zy_link::CLIENT, Net::Own(udp_socket.clone()), input, output);
+""")
+
+patch(RS_KCP, "直连（发起的一方）：不再需要单独的停止信号", r"""        let (stop_sender, stop_receiver) = oneshot::channel();
+        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+""", r"""        let link = Link::start(zy_link::CLIENT, Net::Own(udp_socket.clone()), input, output);
+""")
+
+patch(RS_KCP, "直连：建好以后返回的内容", r"""            Ok((
+                Self {
+                    endpoint,
+                    conn_id,
+                    stop_sender: Some(stop_sender),
+                },
+                Self::create_framed(stream, udp_socket.local_addr().ok()),
+            ))
+""", r"""            let stream = link.stream(stream);
+            Ok((
+                Self {
+                    endpoint,
+                    conn_id,
+                    link,
+                },
+                Self::create_framed(stream, udp_socket.local_addr().ok()),
+            ))
+""", 2)
+
+patch(RS_KCP, "直连：原来的收发循环由 zy_link 代替", r"""
+    async fn kcp_io(
+        udp_socket: Arc<UdpSocket>,
+        input: mpsc::Sender<KcpPacket>,
+        mut output: mpsc::Receiver<KcpPacket>,
+        mut stop_receiver: oneshot::Receiver<()>,
+    ) {
+        let udp = udp_socket.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0; 1500];
+            // Socket errors are ICMP unreachable on a connected UDP socket — advisory, and
+            // routine while a hole forms — so treat them as loss and let KCP's pong timeout reap
+            // a link that is really dead. One throttle PER DIRECTION: the error is reported once
+            // and cleared, so send-ok/recv-err alternates and a shared counter never fires.
+            loop {
+                tokio::select! {
+                    _ = &mut stop_receiver => {
+                        log::debug!("KCP io loop received stop signal");
+                        break;
+                    }
+                    Some(data) = output.recv() => {
+                        if let Err(e) = udp.send(&data.inner()).await {
+                            if let Some(n) = KCP_SEND_ERR_LOG.due() {
+                                log::debug!("KCP send error x{n} (treated as loss), last: {e}");
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    }
+                    result = udp.recv_from(&mut buf) => {
+                        match result {
+                            Ok((size, _)) => {
+                                if size < std::mem::size_of::<KcpPacketHeader>() {
+                                    continue;
+                                }
+                                input
+                                    .send(BytesMut::from(&buf[..size]).into())
+                                    .await.ok();
+                            }
+                            Err(e) => {
+                                if let Some(n) = KCP_RECV_ERR_LOG.due() {
+                                    log::debug!("KCP recv error x{n} (treated as loss), last: {e}");
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                        }
+                    }
+                    else => {
+                        log::debug!("KCP endpoint input closed");
+                        break;
+                    }
+                }
+            }
+        });
+    }
+}
+
+impl Drop for KcpStream {
+    fn drop(&mut self) {
+        if let Some(sender) = self.stop_sender.take() {
+            let _ = sender.send(());
+        }
+    }
+}
+""", r"""}
+
+impl Drop for KcpStream {
+    fn drop(&mut self) {
+        self.link.stop();
+    }
+}
+""")
+
+patch(RS_SERVER, "被控端：到中继服务器的连接", r"""    let mut stream = socket_client::connect_tcp(
+        socket_client::ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
+        CONNECT_TIMEOUT,
+    )
+    .await?;
+    let mut msg_out = RendezvousMessage::new();
+    let licence_key""", r"""    let (mut stream, _) = crate::zy_relay::connect(relay_server, ipv4 || use_ws_proxy).await?;
+    let mut msg_out = RendezvousMessage::new();
+    let licence_key""")
+
+patch(RS_CLIENT, "主控端：到中继服务器的连接，并说明用的是哪种方式", r"""        ipv4: bool,
+    ) -> ResultType<Stream> {
+        crate::common::check_relay_uuid(&uuid)?;""", r"""        ipv4: bool,
+    ) -> ResultType<(Stream, &'static str)> {
+        crate::common::check_relay_uuid(&uuid)?;""")
+
+patch(RS_CLIENT, "主控端：到中继服务器的连接（建立）", r"""        let mut conn = connect_tcp(
+            ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
+            CONNECT_TIMEOUT,
+        )
+        .await
+        .with_context(|| "Failed to connect to relay server")?;
+""", r"""        let (mut conn, typ) = crate::zy_relay::connect(relay_server, ipv4 || use_ws_proxy)
+            .await
+            .with_context(|| "Failed to connect to relay server")?;
+""")
+
+patch(RS_CLIENT, "主控端：到中继服务器的连接（返回）", r"""            conn_type: conn_type.into(),
+            ..Default::default()
+        });
+        conn.send(&msg_out).await?;
+        Ok(conn)
+    }
+""", r"""            conn_type: conn_type.into(),
+            ..Default::default()
+        });
+        conn.send(&msg_out).await?;
+        Ok((conn, typ))
+    }
+""")
+
+patch(RS_CLIENT, "主控端：请求中继时也说明用的是哪种方式", r"""        conn_type: ConnType,
+        switch_code: &str,
+    ) -> ResultType<Stream> {
+        let mut succeed = false;""", r"""        conn_type: ConnType,
+        switch_code: &str,
+    ) -> ResultType<(Stream, &'static str)> {
+        let mut succeed = false;""")
+
+patch(RS_CLIENT, "主控端：长距离时，TCP 直连等一等 UDP（丢包时 UDP 快得多）", r"""            let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);
+            direct_futures.push(
+                async move {
+                    let conn = fut.await?;
+                    Ok((conn, None, "TCP", true))
+                }
+                .boxed(),
+            );
+""", r"""            let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);
+            direct_futures.push(
+                async move {
+                    let began = Instant::now();
+                    let conn = fut.await?;
+                    // ZyDesk: UDP needs one round trip more to connect, but does far better on a
+                    // long line. Either this request or the one racing it carries a UDP attempt.
+                    crate::zy_relay::give_way_to_udp(began).await;
+                    Ok((conn, None, "TCP", true))
+                }
+                .boxed(),
+            );
+""")
+
+patch(RS_CLIENT, "主控端：对方要求走中继时，如果还能试 IPv6 直连，中继先等一等", r"""                        let fut = Self::create_relay(
+                            &peer,
+                            rr.uuid,
+                            rr.relay_server,
+                            &key,
+                            conn_type,
+                            my_addr.is_ipv4(),
+                        );
+""", r"""                        let fut = Self::create_relay(
+                            &peer,
+                            rr.uuid,
+                            rr.relay_server,
+                            &key,
+                            conn_type,
+                            my_addr.is_ipv4(),
+                        );
+                        // ZyDesk: the relay is ready after one round trip and would always win.
+                        let direct_too = !connect_futures.is_empty();
+""")
+
+patch(RS_CLIENT, "主控端：对方要求走中继时", r"""                            async move {
+                                let conn = fut.await?;
+                                Ok((
+                                    conn,
+                                    None,
+                                    if use_ws() { "WebSocket" } else { "Relay" },
+                                    false,
+                                ))
+                            }
+""", r"""                            async move {
+                                let (conn, typ) = fut.await?;
+                                if direct_too {
+                                    tokio::time::sleep(crate::zy_relay::GIVE_WAY).await;
+                                }
+                                Ok((conn, None, typ, false))
+                            }
+""")
+
+patch(RS_CLIENT, "主控端：WebRTC 失败后改走中继（对方要求走中继时）", r"""                                let mut relay_conn = Self::request_relay(""", r"""                                let (mut relay_conn, relay_typ) = Self::request_relay(""")
+
+patch(RS_CLIENT, "主控端：同上，记下方式", r"""                                conn = relay_conn;
+                                typ = if use_ws() { "WebSocket" } else { "Relay" };
+""", r"""                                conn = relay_conn;
+                                typ = relay_typ;
+""")
+
+patch(RS_CLIENT, "主控端：直连不成改走中继", r"""                conn = Self::request_relay(
+                    peer_id,
+                    relay_server.to_owned(),
+                    rendezvous_server,
+                    !signed_id_pk.is_empty(),
+                    key,
+                    token,
+                    conn_type,
+                    &switch_code,
+                )
+                .await;
+                if let Err(e) = conn {
+                    // this direct is mainly used by on_establish_connection_error, so we update it here before bail
+                    interface.update_direct(Some(false));
+                    bail!("Failed to connect via relay server: {}", e);
+                }
+                typ = "Relay";
+                direct = false;
+""", r"""                match Self::request_relay(
+                    peer_id,
+                    relay_server.to_owned(),
+                    rendezvous_server,
+                    !signed_id_pk.is_empty(),
+                    key,
+                    token,
+                    conn_type,
+                    &switch_code,
+                )
+                .await
+                {
+                    Ok((relay_conn, relay_typ)) => {
+                        conn = Ok(relay_conn);
+                        typ = relay_typ;
+                    }
+                    Err(e) => {
+                        // this direct is mainly used by on_establish_connection_error, so we update it here before bail
+                        interface.update_direct(Some(false));
+                        bail!("Failed to connect via relay server: {}", e);
+                    }
+                }
+                direct = false;
+""")
+
+patch(RS_CLIENT, "主控端：WebRTC 失败后改走中继（直连时）", r"""                    Ok(mut relay_conn) => {
+""", r"""                    Ok((mut relay_conn, relay_typ)) => {
+""")
+
+patch(RS_CLIENT, "主控端：同上，记下方式", r"""                                conn = relay_conn;
+                                typ = "Relay";
+                                direct = false;
+                                pk
+""", r"""                                conn = relay_conn;
+                                typ = relay_typ;
+                                direct = false;
+                                pk
+""")
+
+patch(RS_CLIENT, "主控端：不再直接用到的引用", r"""    socket_client::{connect_tcp, connect_tcp_local, ipv4_to_ipv6, new_direct_udp_for_unverified},
+""", r"""    socket_client::{connect_tcp, connect_tcp_local, new_direct_udp_for_unverified},
+""")
+
+patch(RS_SERVER, "被控端：不再直接用到的引用", r"""    socket_client,
+""", r"""""")
+
+patch(RS_COMMON, "UDP / IPv6 直连：没有设置过就按开启处理", r"""    if key == keys::OPTION_ENABLE_UDP_PUNCH
+        || key == keys::OPTION_ENABLE_IPV6_PUNCH
+        || key == keys::OPTION_ENABLE_WEBRTC
+    {
+""", r"""    // ZyDesk: our own server passes on what direct connections over UDP and IPv6 need, so these
+    // two are on unless they were switched off. WebRTC needs more than it does.
+    if key == keys::OPTION_ENABLE_WEBRTC {
+""")
+
+patch(RS_COMMON, "UDP / IPv6 的开关：对连到本机的连接也要起作用", r"""pub fn get_udp_punch_enabled() -> bool {
+    config::option2bool(
+        keys::OPTION_ENABLE_UDP_PUNCH,
+        &get_local_option(keys::OPTION_ENABLE_UDP_PUNCH),
+    )
+}
+
+pub fn get_ipv6_punch_enabled() -> bool {
+    config::option2bool(
+        keys::OPTION_ENABLE_IPV6_PUNCH,
+        &get_local_option(keys::OPTION_ENABLE_IPV6_PUNCH),
+    )
+}
+""", r"""pub fn get_udp_punch_enabled() -> bool {
+    zy_transport_enabled(keys::OPTION_ENABLE_UDP_PUNCH)
+}
+
+pub fn get_ipv6_punch_enabled() -> bool {
+    // ZyDesk: a direct connection over IPv6 uses UDP too.
+    get_udp_punch_enabled() && zy_transport_enabled(keys::OPTION_ENABLE_IPV6_PUNCH)
+}
+
+/// ZyDesk: these two switches are for connections from this computer and to it. The former are
+/// made by the program the user sees, which keeps them among its local options. The latter are
+/// made by the background service, which does not see those and is told about the switches
+/// through the general options (see `ui_interface::set_local_option`).
+fn zy_transport_enabled(key: &str) -> bool {
+    let value = if is_server() {
+        Config::get_option(key)
+    } else {
+        get_local_option(key)
+    };
+    config::option2bool(key, &value)
+}
+""")
+
+patch(RS_UI, "UDP / IPv6 的开关：也告诉后台服务", r"""    LocalConfig::set_option(key.clone(), value);
+""", r"""    // ZyDesk: connections to this computer are made by the background service, which does not
+    // see the local options.
+    if key == keys::OPTION_ENABLE_UDP_PUNCH || key == keys::OPTION_ENABLE_IPV6_PUNCH {
+        set_option(key.clone(), value.clone());
+    }
+    LocalConfig::set_option(key.clone(), value);
+""")
+
+patch(RS_MEDIATOR, "被控端：本机关闭了 UDP 时，按对方没有提出 UDP 处理", r"""        let peer_addr_v6 = hbb_common::AddrMangle::decode(&ph.socket_addr_v6);
+        let local_proxy = use_ws() || Config::is_proxy();
+""", r"""        // ZyDesk: with UDP switched off on this computer, answer as if it had not been offered.
+        let mut ph = ph;
+        if !crate::get_udp_punch_enabled() {
+            ph.udp_port = 0;
+        }
+        let peer_addr_v6 = hbb_common::AddrMangle::decode(&ph.socket_addr_v6);
+        let local_proxy = use_ws() || Config::is_proxy();
+""")
+
+patch(RS_MEDIATOR, "被控端：本机关闭了 IPv6 直连时，不回应 IPv6", r"""        let punch_v6 = peer_addr_v6.port() > 0 && !relay;
+""", r"""        let punch_v6 = peer_addr_v6.port() > 0 && !relay && crate::get_ipv6_punch_enabled();
+""")
+
+patch(RS_MEDIATOR, "被控端：同上（两台电脑在同一个网络时）", r"""        if peer_addr_v6.port() > 0 && !relay {
+""", r"""        if peer_addr_v6.port() > 0 && !relay && crate::get_ipv6_punch_enabled() {
+""")
+
+patch(RS_CLIENT, "主控端：UDP 直连用的接口，接收缓冲放大", r"""            if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
+""", r"""            if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
+                let socket = crate::zy_relay::roomy(socket).await;
+""")
+
+patch(RS_MEDIATOR, "被控端：UDP 直连用的接口，接收缓冲放大", r"""        let (socket, addr) = new_direct_udp_for(&self.host).await?;
+        let data = msg_out.write_to_bytes()?;
+""", r"""        let (socket, addr) = new_direct_udp_for(&self.host).await?;
+        let socket = crate::zy_relay::roomy(socket).await;
+        let data = msg_out.write_to_bytes()?;
+""")
+
+patch(RS_COMMON, "IPv6 直连用的接口，接收缓冲放大", r"""        Ok(socket) => {
+            if let Ok(local_addr_v6) = socket.local_addr() {
+                return Some((
+                    Arc::new(socket),
+""", r"""        Ok(socket) => {
+            let socket = crate::zy_relay::roomy(Arc::new(socket)).await;
+            if let Ok(local_addr_v6) = socket.local_addr() {
+                return Some((
+                    socket,
+""")
+
+patch(COMMON, "连接方式的说明：经过中继时，两段各走各的，只有本机这一段用 UDP 才写出来", r"""  if (streamType == 'Relay') {
+    streamType = 'TCP';
+  }
+""", r"""  if (streamType == 'Relay') {
+    // ZyDesk: each of the two legs to the relay is TCP or UDP by itself, and this
+    // side only knows its own.
+    streamType = '';
+  }
+""")
+
 
 # ---------------------------------------------------------------- 10. 中文翻译
 
@@ -4137,6 +4791,12 @@ CN_NEW = [
     ("Paused", "已暂停"),
     ("Permanent password", "安全密码"),
     ("Set", "设置"),
+    ("Modify", "修改"),
+    ("Already set", "已设置"),
+    ("Not set", "未设置"),
+    ("The permanent password cannot be changed while this computer is being controlled", "本设备正在被远程控制，暂时无法修改安全密码"),
+    ("Keeps the picture smooth over long distances or unstable networks. When off, only TCP is used.", "距离较远或网络不稳定时，画面更流畅。关闭后仅使用 TCP。"),
+    ("Takes effect only when UDP is enabled.", "仅在启用 UDP 传输时生效。"),
     ("Show", "显示"),
     ("Hide", "隐藏"),
     ("Copy", "复制"),
@@ -4197,6 +4857,7 @@ CN_NEW = [
 
 # 官方已有的中文说法，换成行业里通用的叫法：（英文原文，官方的中文，新的中文）
 CN_CHANGE = [
+    ("Unlock with PIN", "使用 PIN 码解锁设置", "使用 PIN 码保护设置"),
     ("length>=8", "长度不小于 8", "至少 8 位"),
     ("enable-bot-tip", "如果您启用此功能，您可以从您的机器人接收双重认证码，亦可作为连线通知之用。", "启用后，可以通过您的机器人接收双重认证验证码，也可以接收连接通知。"),
     ("connecting_status", "正在接入 RustDesk 网络...", "正在连接服务器..."),
@@ -4362,7 +5023,7 @@ CN_CHANGE = [
     ("Ask the remote user for authentication", "请求远端用户授权", "请求对方授权"),
     ("Transmit the username and password of administrator", "发送管理员账号的用户名密码", "输入管理员账号的用户名和密码"),
     ("Enable TCP hole punching", "启用 TCP 打洞", "启用 TCP 直连"),
-    ("Enable UDP hole punching", "启用 UDP 打洞", "启用 UDP 直连"),
+    ("Enable UDP hole punching", "启用 UDP 打洞", "启用 UDP 传输"),
     ("Enable IPv6 P2P connection", "启用 IPv6 P2P 连接", "启用 IPv6 直连"),
     ("Enable WebRTC P2P connection", "启用 WebRTC P2P 连接", "启用 WebRTC 直连"),
     ("Too short, at least 6 characters.", "太短了，至少 6 个字符", "密码长度不能少于 6 位"),
@@ -4454,6 +5115,1660 @@ K1VGWQkCCFGDAPi6MIsa63+6X+vtMmF90ByNXr/96mUA4EslF6vvfnGrGACW+nMCWG74gESqIiFIV78M
 NPkoAAAAAElFTkSuQmCC
 """),
 ]
+
+# ---------------------------------------------------------------- 10c. 新增的源码文件（版本 10）
+#
+# src/zy_link.rs 和服务器程序里的是同一个文件（服务器的在 zydesk_server.py 里）。
+NEW_FILES = {
+    "src/zy_link.rs": r'''//! Carries a session over UDP on long lines that lose packets, on top of the KCP code the direct
+//! connections already use. KCP keeps the order and confirms what arrived; this file decides when
+//! to send and what to send again:
+//!
+//! - the amount on the way and the pace follow what the line really delivers, so that a narrow
+//!   line is filled but not flooded and the program is held back before seconds of pictures pile up;
+//! - a packet counts as lost once packets sent clearly later have arrived, not after a fixed wait,
+//!   so that a line that merely became slower is not loaded with everything twice;
+//! - while the line loses packets and has room, every small group of packets is followed by a few
+//!   repair packets, from which the other end rebuilds what was lost without another round trip.
+//!
+//! On the wire this is plain KCP: the other end may be a version without this file. That one gets
+//! plain second copies instead of repair packets, which it would not know.
+//!
+//! The client and the server program each use their own part of this file.
+#![allow(dead_code)]
+
+use hbb_common::{
+    anyhow::{anyhow, bail},
+    bytes::{Buf, Bytes, BytesMut},
+    log,
+    tokio::{
+        self,
+        io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf},
+        net::UdpSocket,
+        sync::{mpsc, Notify},
+        time::{sleep, sleep_until, timeout, Duration, Instant},
+    },
+    ResultType,
+};
+use kcp_sys::{
+    endpoint::{ConnId, KcpEndpoint},
+    ffi_safe::KcpConfig,
+    packet_def::KcpPacket,
+    stream::KcpStream,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
+    task::{Context, Poll, Waker},
+};
+
+/// What the KCP library puts in front of KCP's own segments; byte 12 holds its flags.
+pub const HEADER_LEN: usize = 14;
+const FLAG_SYN: u8 = 1;
+const FLAG_ACK: u8 = 2;
+const FLAG_DATA: u8 = 8;
+/// Answers the library makes by sending back what it got, byte 13 included.
+const FLAG_RST: u8 = 16;
+const FLAG_PONG: u8 = 64;
+/// Not one of the library's: a repair packet, meant for this file at the other end.
+const FLAG_REPAIR: u8 = 128;
+/// Byte 13 is unused by the library. This file says there that it knows repair packets, and with
+/// the lower bits how many percent of the packets sent to it are lost.
+const KNOWS_REPAIR: u8 = 128;
+/// KCP's own header: conv 4, command 1, fragment 1, window 2, time 4, number 4, expected 4, length 4.
+const SEGMENT_HEADER_LEN: usize = 24;
+const CMD_PUSH: u8 = 81;
+const CMD_ACK: u8 = 82;
+const MSS: u64 = 1176;
+const DATAGRAM_LEN: usize = HEADER_LEN + SEGMENT_HEADER_LEN + MSS as usize;
+
+/// KCP keeps at most 1024 segments; staying below leaves room for partly filled ones.
+const MAX_KEPT: u64 = 960;
+const MAX_WINDOW: u64 = 900 * MSS;
+const MIN_WINDOW: u64 = 16 * MSS;
+/// Timers can be 16 ms late on Windows; what was due meanwhile goes out at once.
+const CATCH_UP: Duration = Duration::from_millis(20);
+/// The other end confirms in batches every 10 ms, and a second copy comes `COPY_DELAY` later.
+const REORDER: Duration = Duration::from_millis(25);
+const COPY_DELAY: Duration = Duration::from_millis(12);
+const EXTRA_BURST: f64 = 48.0 * 1024.0;
+/// Segments that share their repair packets, and what stands in front of a repair packet's data:
+/// first number 4, how many segments 1, which repair packet 1, window 2, time 4, expected 4.
+const MAX_GROUP: usize = 12;
+const REPAIR_HEAD_LEN: usize = 16;
+/// Segments remembered to rebuild others of their group from.
+const REMEMBERED: u32 = 128;
+const RTT_MIN_AGE: Duration = Duration::from_secs(10);
+/// Every other second both ends ask each other for a sign of life. This much silence means that
+/// the other end, or the way to it, is gone.
+const SILENCE: Duration = Duration::from_secs(10);
+/// How long a stream that was let go may take to deliver what was written to it.
+const LINGER: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Bytes per second that repair packets and second copies may use.
+    pub extra: f64,
+    /// Bytes that may be on the way before anything is known about the line.
+    pub first_window: u64,
+    /// Send the packets that open the connection twice.
+    pub greet_twice: bool,
+}
+
+/// For a computer that controls or is controlled: its line is its own.
+pub const CLIENT: Limits = Limits {
+    extra: 250_000.0,
+    first_window: 112 * 1024,
+    greet_twice: true,
+};
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    /// KCP has numbered it but its datagram never got here; KCP offers it again by itself.
+    Unseen,
+    OnTheWay,
+    Lost,
+    Arrived,
+}
+
+struct Sent {
+    /// Header and data as KCP wrote them.
+    segment: Bytes,
+    at: Instant,
+    times: u32,
+    state: State,
+    /// What had been delivered when it left, to tell the rate once it arrives.
+    delivered: u64,
+    delivered_at: Instant,
+    first_sent_at: Instant,
+    app_limited: bool,
+}
+
+impl Sent {
+    fn unseen(now: Instant) -> Self {
+        Self {
+            segment: Bytes::new(),
+            at: now,
+            times: 0,
+            state: State::Unseen,
+            delivered: 0,
+            delivered_at: now,
+            first_sent_at: now,
+            app_limited: true,
+        }
+    }
+
+    fn len(&self) -> u64 {
+        self.segment.len().saturating_sub(SEGMENT_HEADER_LEN) as u64
+    }
+}
+
+struct Control {
+    // From the program, not yet given to KCP.
+    queue: VecDeque<Bytes>,
+    queued: u64,
+    writer: Option<Waker>,
+    closing: bool,
+    finished: bool,
+    dead: bool,
+
+    // Given to KCP.
+    handed: u64,
+    emitted: u64,
+    sent: VecDeque<Sent>,
+    first_sn: u32,
+    next_sn: u32,
+    lost: VecDeque<u32>,
+    on_the_way: u64,
+    last_sent_at: Instant,
+    tail_probes: u32,
+    /// When the latest sent packet that is known to have arrived left here.
+    newest_arrived: Option<Instant>,
+
+    // What a segment sent again must carry: the current state of the opposite direction.
+    header: [u8; HEADER_LEN],
+    expected_out: [u8; 4],
+    window_out: [u8; 2],
+    clock: (u32, Instant),
+    /// Free segments at the other end, now and at most: the difference waits there to be read.
+    peer_free: u64,
+    peer_free_max: u64,
+    peer_free_at: Instant,
+
+    // What the line delivers.
+    delivered: u64,
+    delivered_at: Instant,
+    /// When the segment confirmed last was sent.
+    first_sent_at: Instant,
+    app_limited_until: u64,
+    hello_at: Option<Instant>,
+    srtt: Option<Duration>,
+    rttvar: Duration,
+    rtt_min: Option<Duration>,
+    rtt_min_at: Instant,
+    rtt_probe: Option<(Instant, Option<Duration>)>,
+    /// (round, bytes per second), highest first.
+    rates: VecDeque<(u64, f64)>,
+    round: u64,
+    round_ends: u64,
+    full_rate: f64,
+    full_rounds: u32,
+    filled: bool,
+    phase: usize,
+    phase_at: Instant,
+    next_send: Instant,
+
+    // Losses and second copies.
+    counted_since: Instant,
+    counted_sent: u32,
+    counted_lost: u32,
+    lossy: bool,
+    loss: f64,
+    /// The opposite direction: numbers that came in at first try, and those that were missing then.
+    next_in: u32,
+    came_in: u32,
+    missed_in: u32,
+    loss_in: f64,
+    /// What the other end says about this direction, once it has shown that it can.
+    told_loss: Option<f64>,
+
+    // Repair packets.
+    group_from: u32,
+    remembered: HashMap<u32, Bytes>,
+    repairs: VecDeque<Repairs>,
+    rebuilt: u64,
+
+    extra_budget: f64,
+    extra_budget_at: Instant,
+    limits: Limits,
+}
+
+/// Repair packets that wait for enough of their group to arrive.
+struct Repairs {
+    from: u32,
+    count: usize,
+    packets: Vec<(u8, Bytes)>,
+}
+
+enum Step {
+    /// A piece for KCP.
+    Hand(BytesMut),
+    /// A datagram of lost segments, and whether a second copy should follow.
+    Again(BytesMut, bool),
+    Wait(Option<Instant>),
+    Finish,
+}
+
+impl Control {
+    fn new(limits: Limits) -> Self {
+        let now = Instant::now();
+        Self {
+            queue: VecDeque::new(),
+            queued: 0,
+            writer: None,
+            closing: false,
+            finished: false,
+            dead: false,
+            handed: 0,
+            emitted: 0,
+            sent: VecDeque::new(),
+            first_sn: 0,
+            next_sn: 0,
+            lost: VecDeque::new(),
+            on_the_way: 0,
+            last_sent_at: now,
+            tail_probes: 0,
+            newest_arrived: None,
+            header: [0; HEADER_LEN],
+            expected_out: [0; 4],
+            window_out: [0; 2],
+            clock: (0, now),
+            peer_free: 0,
+            peer_free_max: 0,
+            peer_free_at: now,
+            delivered: 0,
+            delivered_at: now,
+            first_sent_at: now,
+            app_limited_until: 0,
+            hello_at: None,
+            srtt: None,
+            rttvar: Duration::ZERO,
+            rtt_min: None,
+            rtt_min_at: now,
+            rtt_probe: None,
+            rates: VecDeque::new(),
+            round: 0,
+            round_ends: 0,
+            full_rate: 0.0,
+            full_rounds: 0,
+            filled: false,
+            phase: 0,
+            phase_at: now,
+            next_send: now,
+            counted_since: now,
+            counted_sent: 0,
+            counted_lost: 0,
+            lossy: false,
+            loss: 0.0,
+            next_in: 0,
+            came_in: 0,
+            missed_in: 0,
+            loss_in: 0.0,
+            told_loss: None,
+            group_from: 0,
+            remembered: HashMap::new(),
+            repairs: VecDeque::new(),
+            rebuilt: 0,
+            extra_budget: EXTRA_BURST,
+            extra_budget_at: now,
+            limits,
+        }
+    }
+
+    fn rate(&self) -> f64 {
+        self.rates.front().map_or(0.0, |r| r.1)
+    }
+
+    /// In the network, or given to KCP and about to be.
+    fn pipe(&self) -> u64 {
+        self.on_the_way + self.handed.saturating_sub(self.emitted)
+    }
+
+    /// Arrived, but not read by the program there yet, as far as the last confirmation tells.
+    /// With nothing on the way no further one will come, so after a while it is taken as read:
+    /// the next piece brings a new answer.
+    fn waiting_at_peer(&self, now: Instant) -> u64 {
+        if self.pipe() == 0 && now >= self.ask_peer_at() {
+            return 0;
+        }
+        self.peer_free_max.saturating_sub(self.peer_free) * MSS
+    }
+
+    fn ask_peer_at(&self) -> Instant {
+        self.peer_free_at + self.srtt.unwrap_or_default().max(REORDER) + REORDER
+    }
+
+    fn window(&self) -> u64 {
+        let (Some(rtt), true) = (self.rtt_min, self.rate() > 0.0) else {
+            return self.limits.first_window;
+        };
+        // What the line holds when it is just full.
+        let holds = self.rate() * (rtt + Duration::from_millis(10)).as_secs_f64();
+        let gain = match (&self.rtt_probe, self.filled) {
+            (Some(_), _) => return ((holds * 0.5) as u64).clamp(4 * MSS, MAX_WINDOW),
+            (None, true) => 1.5,
+            (None, false) => 2.5,
+        };
+        ((holds * gain) as u64 + 4 * MSS).clamp(MIN_WINDOW, MAX_WINDOW)
+    }
+
+    fn pace(&self) -> f64 {
+        const CYCLE: [f64; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let rtt = self.rtt_min.or(self.srtt).unwrap_or(Duration::from_millis(100));
+        let first = self.limits.first_window as f64 / rtt.as_secs_f64().max(0.01);
+        if self.rate() == 0.0 {
+            return first * 2.0;
+        }
+        if self.filled {
+            self.rate() * CYCLE[self.phase]
+        } else {
+            (self.rate() * 2.5).max(first)
+        }
+        .max(32.0 * 1024.0)
+    }
+
+    fn may_accept(&self, now: Instant) -> bool {
+        let ahead = ((self.rate() * 0.1) as u64).clamp(16 * 1024, 256 * 1024);
+        self.queued + self.pipe() + self.waiting_at_peer(now) < self.window() + ahead
+    }
+
+    fn take_writer(&mut self, now: Instant) -> Option<Waker> {
+        if self.writer.is_some() && (self.dead || self.may_accept(now)) {
+            return self.writer.take();
+        }
+        None
+    }
+
+    fn tail_probe_at(&self) -> Option<Instant> {
+        if self.on_the_way == 0 {
+            return None;
+        }
+        let wait = match self.srtt {
+            Some(srtt) => srtt + (self.rttvar * 4).max(Duration::from_millis(20)) + REORDER,
+            None => Duration::from_millis(600),
+        };
+        // Twice in quick succession, then less and less often.
+        Some(self.last_sent_at + wait * (1 << self.tail_probes.saturating_sub(1).min(4)))
+    }
+
+    /// What to do now, or when to ask again.
+    fn next_step(&mut self, now: Instant) -> Step {
+        if self.dead {
+            return Step::Finish;
+        }
+        if let Some((until, best)) = self.rtt_probe {
+            if now >= until {
+                self.rtt_probe = None;
+                self.rtt_min = best.or(self.rtt_min);
+                self.rtt_min_at = now;
+            }
+        }
+        let mut again_at = self.rtt_probe.as_ref().map(|p| p.0);
+        let mut sooner = |t: Option<Instant>| {
+            again_at = match (again_at, t) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        };
+        // Nothing sent later can tell that the last packets were lost: after a while, ask by
+        // sending the oldest of them again.
+        if let Some(at) = self.tail_probe_at() {
+            if now >= at {
+                self.tail_probes += 1;
+                if let Some(i) = self.sent.iter().position(|s| s.state == State::OnTheWay) {
+                    self.mark_lost(i);
+                }
+            } else {
+                sooner(Some(at));
+            }
+        }
+        if self.queue.is_empty() {
+            self.app_limited_until = (self.delivered + self.pipe()).max(1);
+        }
+        let paced = now < self.next_send;
+        if !self.lost.is_empty() && self.on_the_way < self.window() {
+            if !paced {
+                if let Some(datagram) = self.send_again(now) {
+                    let copy = self.spare(datagram.len(), now);
+                    return Step::Again(datagram, copy);
+                }
+            } else {
+                sooner(Some(self.next_send));
+            }
+        }
+        if self.queue.is_empty() {
+            if self.closing && !self.finished {
+                self.finished = true;
+                return Step::Finish;
+            }
+            return Step::Wait(again_at);
+        }
+        // KCP keeps no more than 1024 segments behind the oldest one missing at the other end.
+        let kept = self.sent.len() as u64 + self.handed.saturating_sub(self.emitted) / MSS;
+        if kept >= MAX_KEPT || self.pipe() + self.waiting_at_peer(now) >= self.window() {
+            if self.pipe() == 0 {
+                sooner(Some(self.ask_peer_at()));
+            }
+            return Step::Wait(again_at);
+        }
+        if paced {
+            sooner(Some(self.next_send));
+            return Step::Wait(again_at);
+        }
+        // Two milliseconds of the line, so that a fast one is not served in crumbs.
+        let size = ((self.rate() * 0.002) as u64 / MSS).clamp(4, 32) as usize * MSS as usize;
+        let mut chunk = BytesMut::with_capacity(size.min(self.queued as usize));
+        while chunk.len() < size {
+            let Some(front) = self.queue.front_mut() else {
+                break;
+            };
+            let n = front.len().min(size - chunk.len());
+            chunk.extend_from_slice(&front[..n]);
+            front.advance(n);
+            if front.is_empty() {
+                self.queue.pop_front();
+            }
+        }
+        self.queued -= chunk.len() as u64;
+        self.handed += chunk.len() as u64;
+        self.spend(chunk.len(), now);
+        Step::Hand(chunk)
+    }
+
+    fn spend(&mut self, n: usize, now: Instant) {
+        let from = self.next_send.max(now.checked_sub(CATCH_UP).unwrap_or(now));
+        self.next_send = from + Duration::from_secs_f64(n as f64 / self.pace());
+    }
+
+    /// Whether the line can take `n` bytes beyond what is needed: only one that loses packets and
+    /// is far from full gets them.
+    fn spare(&mut self, n: usize, now: Instant) -> bool {
+        let since = now.saturating_duration_since(self.extra_budget_at).as_secs_f64();
+        self.extra_budget_at = now;
+        self.extra_budget = (self.extra_budget + since * self.limits.extra).min(EXTRA_BURST);
+        if !self.lossy || self.pipe() > self.window() * 3 / 4 || self.extra_budget < n as f64 {
+            return false;
+        }
+        self.extra_budget -= n as f64;
+        true
+    }
+
+    /// The repair packets for the segments sent since the last ones, once a group is complete or
+    /// nothing follows for now.
+    fn repair_packets(&mut self, now: Instant) -> Vec<BytesMut> {
+        let count = self.next_sn.wrapping_sub(self.group_from) as usize;
+        let more = !self.queue.is_empty() || self.handed > self.emitted;
+        if count == 0 || count < MAX_GROUP && more {
+            return Vec::new();
+        }
+        let from = std::mem::replace(&mut self.group_from, self.next_sn);
+        let Some(loss) = self.told_loss.filter(|_| self.lossy && count <= MAX_GROUP) else {
+            return Vec::new();
+        };
+        let data: Vec<Bytes> = (0..count)
+            .filter_map(|i| {
+                let i = from.wrapping_add(i as u32).wrapping_sub(self.first_sn) as usize;
+                self.sent.get(i).filter(|s| s.times > 0).map(|s| s.segment.slice(SEGMENT_HEADER_LEN..))
+            })
+            .collect();
+        if data.len() != count {
+            return Vec::new();
+        }
+        let len = data.iter().map(|d| d.len()).max().unwrap_or(0) + 2;
+        let want = repair::how_many(count, len, loss);
+        let time = self.time_out(now);
+        let mut packets = Vec::with_capacity(want);
+        for which in 0..want {
+            if !self.spare(HEADER_LEN + REPAIR_HEAD_LEN + len, now) {
+                break;
+            }
+            let mut out = BytesMut::with_capacity(HEADER_LEN + REPAIR_HEAD_LEN + len);
+            out.extend_from_slice(&self.header);
+            out[12] = FLAG_REPAIR;
+            out.extend_from_slice(&from.to_le_bytes());
+            out.extend_from_slice(&[count as u8, which as u8]);
+            out.extend_from_slice(&self.window_out);
+            out.extend_from_slice(&time);
+            out.extend_from_slice(&self.expected_out);
+            out.extend_from_slice(&repair::encode(&data, which as u8, len));
+            packets.push(out);
+        }
+        packets
+    }
+
+    /// KCP's clock, as far as its last datagram tells.
+    fn time_out(&self, now: Instant) -> [u8; 4] {
+        let since = now.saturating_duration_since(self.clock.1).as_millis() as u32;
+        self.clock.0.wrapping_add(since).to_le_bytes()
+    }
+
+    /// Takes a repair packet in; returns the segments that can be rebuilt with it.
+    fn on_repair(&mut self, datagram: Bytes) -> Vec<BytesMut> {
+        let head = HEADER_LEN + REPAIR_HEAD_LEN;
+        if datagram.len() < head + 2 {
+            return Vec::new();
+        }
+        let from = u32::from_le_bytes([datagram[14], datagram[15], datagram[16], datagram[17]]);
+        let (count, which) = (datagram[18] as usize, datagram[19]);
+        if count == 0 || count > MAX_GROUP || which as usize >= repair::MOST {
+            return Vec::new();
+        }
+        // Everything of an old group has long been sent again.
+        if self.next_in.wrapping_sub(from) as i32 > REMEMBERED as i32 / 2 {
+            return Vec::new();
+        }
+        match self.repairs.iter_mut().find(|r| r.from == from) {
+            Some(r) if r.count == count && r.packets.iter().all(|p| p.0 != which) => {
+                r.packets.push((which, datagram));
+            }
+            Some(_) => return Vec::new(),
+            None => {
+                if self.repairs.len() >= 32 {
+                    self.repairs.pop_front();
+                }
+                self.repairs.push_back(Repairs { from, count, packets: vec![(which, datagram)] });
+            }
+        }
+        self.rebuild(from)
+    }
+
+    fn rebuild(&mut self, sn: u32) -> Vec<BytesMut> {
+        let Some(at) = self.repairs.iter().position(|r| (sn.wrapping_sub(r.from) as usize) < r.count) else {
+            return Vec::new();
+        };
+        let r = &self.repairs[at];
+        let head = HEADER_LEN + REPAIR_HEAD_LEN;
+        let known: Vec<Option<&[u8]>> = (0..r.count as u32)
+            .map(|i| self.remembered.get(&r.from.wrapping_add(i)).map(|b| &b[..]))
+            .collect();
+        let missing = known.iter().filter(|k| k.is_none()).count();
+        if missing > r.packets.len() {
+            return Vec::new();
+        }
+        let packets: Vec<(u8, &[u8])> = r.packets.iter().map(|(which, d)| (*which, &d[head..])).collect();
+        let (from, last) = (r.from, r.packets[r.packets.len() - 1].1.clone());
+        let found = repair::decode(&known, &packets).unwrap_or_default();
+        self.repairs.remove(at);
+        let mut out = Vec::with_capacity(found.len());
+        for (i, data) in found {
+            let sn = from.wrapping_add(i as u32);
+            let mut d = BytesMut::with_capacity(HEADER_LEN + SEGMENT_HEADER_LEN + data.len());
+            d.extend_from_slice(&last[..HEADER_LEN]);
+            d[12] = FLAG_DATA | FLAG_ACK;
+            d.extend_from_slice(&last[..4]);
+            d.extend_from_slice(&[CMD_PUSH, 0]);
+            d.extend_from_slice(&last[20..22]);
+            d.extend_from_slice(&last[22..26]);
+            d.extend_from_slice(&sn.to_le_bytes());
+            d.extend_from_slice(&last[26..30]);
+            d.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            d.extend_from_slice(&data);
+            self.remembered.insert(sn, data.into());
+            self.rebuilt += 1;
+            out.push(d);
+        }
+        out
+    }
+
+    /// Looks at a datagram KCP wants to send. Returns what should really go out, and whether a
+    /// second copy should follow. New data is noted; what KCP repeats on its own is left out,
+    /// because repeating is decided here.
+    fn on_output(&mut self, datagram: BytesMut, now: Instant) -> Option<(BytesMut, bool)> {
+        self.header.copy_from_slice(&datagram[..HEADER_LEN]);
+        if datagram[12] & FLAG_DATA == 0 || datagram.len() == HEADER_LEN {
+            if datagram[12] & FLAG_SYN != 0 {
+                self.hello_at.get_or_insert(now);
+            }
+            // The greeting of the side that calls goes out twice: it is tiny, and one that is
+            // lost costs seconds. The other side answers what it gets, and no more.
+            let greeting = datagram[12] & (FLAG_SYN | FLAG_ACK) != 0 && self.limits.greet_twice;
+            return Some((datagram, greeting));
+        }
+        let datagram = datagram.freeze();
+        let (mut out, mut has_new) = (BytesMut::with_capacity(datagram.len()), false);
+        out.extend_from_slice(&datagram[..HEADER_LEN]);
+        for s in segments(&datagram) {
+            self.window_out.copy_from_slice(&s.bytes[6..8]);
+            self.expected_out.copy_from_slice(&s.bytes[16..20]);
+            if s.cmd == CMD_PUSH {
+                self.clock = (s.time, now);
+                let ahead = s.sn.wrapping_sub(self.next_sn) as i32;
+                let i = s.sn.wrapping_sub(self.first_sn) as usize;
+                if ahead > 2048 || ahead < 0 && self.sent.get(i).map_or(true, |e| e.state != State::Unseen) {
+                    continue;
+                }
+                has_new = true;
+                self.counted_sent += 1;
+                if self.on_the_way == 0 {
+                    // The pause before this must not count as slowness of the line.
+                    self.delivered_at = now;
+                    self.first_sent_at = now;
+                }
+                while self.sent.len() <= i {
+                    self.sent.push_back(Sent::unseen(now));
+                    self.next_sn = self.next_sn.wrapping_add(1);
+                }
+                self.sent[i] = Sent {
+                    segment: datagram.slice_ref(s.bytes),
+                    at: now,
+                    times: 1,
+                    state: State::OnTheWay,
+                    delivered: self.delivered,
+                    delivered_at: self.delivered_at,
+                    first_sent_at: self.first_sent_at,
+                    app_limited: self.delivered < self.app_limited_until,
+                };
+                let len = self.sent[i].len();
+                self.emitted += len;
+                self.on_the_way += len;
+                self.last_sent_at = now;
+            }
+            out.extend_from_slice(s.bytes);
+        }
+        if out.len() == HEADER_LEN {
+            return None;
+        }
+        // Only confirmations: one that is lost makes the other end send its data again.
+        let copy = if has_new {
+            self.told_loss.is_none() && self.spare(out.len(), now)
+        } else {
+            self.lossy || self.loss_in >= 0.02
+        };
+        Some((out, copy))
+    }
+
+    /// One datagram of lost segments.
+    fn send_again(&mut self, now: Instant) -> Option<BytesMut> {
+        let mut out = BytesMut::with_capacity(DATAGRAM_LEN);
+        while let Some(&sn) = self.lost.front() {
+            let time = self.time_out(now);
+            let app_limited = self.delivered < self.app_limited_until;
+            let i = sn.wrapping_sub(self.first_sn) as usize;
+            match self.sent.get_mut(i) {
+                Some(s) if s.state == State::Lost => {
+                    if out.is_empty() {
+                        out.extend_from_slice(&self.header);
+                        out[12] = FLAG_DATA | FLAG_ACK;
+                    } else if out.len() + s.segment.len() > DATAGRAM_LEN {
+                        break;
+                    }
+                    let at = out.len();
+                    out.extend_from_slice(&s.segment);
+                    out[at + 6..at + 8].copy_from_slice(&self.window_out);
+                    out[at + 8..at + 12].copy_from_slice(&time);
+                    out[at + 16..at + 20].copy_from_slice(&self.expected_out);
+                    if self.on_the_way == 0 {
+                        self.delivered_at = now;
+                        self.first_sent_at = now;
+                    }
+                    s.state = State::OnTheWay;
+                    s.at = now;
+                    s.times += 1;
+                    s.delivered = self.delivered;
+                    s.delivered_at = self.delivered_at;
+                    s.first_sent_at = self.first_sent_at;
+                    s.app_limited = app_limited;
+                    self.on_the_way += s.len();
+                    self.last_sent_at = now;
+                    self.counted_sent += 1;
+                }
+                _ => {}
+            }
+            self.lost.pop_front();
+        }
+        if out.is_empty() {
+            return None;
+        }
+        self.spend(out.len(), now);
+        Some(out)
+    }
+
+    fn mark_lost(&mut self, i: usize) {
+        let s = &mut self.sent[i];
+        s.state = State::Lost;
+        self.on_the_way = self.on_the_way.saturating_sub(s.len());
+        self.lost.push_back(self.first_sn.wrapping_add(i as u32));
+        self.counted_lost += 1;
+    }
+
+    /// Looks at a datagram that came in.
+    fn on_input(&mut self, datagram: &Bytes, now: Instant) {
+        if datagram[13] & KNOWS_REPAIR != 0 && datagram[12] & (FLAG_RST | FLAG_PONG) == 0 {
+            let told = (datagram[13] & !KNOWS_REPAIR).min(100) as f64 / 100.0;
+            self.told_loss = Some(told);
+            self.lossy = told >= 0.02;
+        }
+        if datagram[12] & FLAG_DATA == 0 {
+            if datagram[12] & FLAG_ACK != 0 && self.srtt.is_none() {
+                // The greeting may have been sent more than once, so this is only a first idea.
+                self.srtt = self.hello_at.map(|t| now.saturating_duration_since(t));
+                self.rttvar = self.srtt.unwrap_or_default() / 8;
+            }
+            return;
+        }
+        let before = self.delivered;
+        for s in segments(datagram) {
+            self.peer_free = u16::from_le_bytes([s.bytes[6], s.bytes[7]]) as u64;
+            self.peer_free_max = self.peer_free_max.max(self.peer_free);
+            self.peer_free_at = now;
+            while self.first_sn != self.next_sn && (s.expected.wrapping_sub(self.first_sn) as i32) > 0 {
+                self.arrived(0, now);
+                self.sent.pop_front();
+                self.first_sn = self.first_sn.wrapping_add(1);
+            }
+            if s.cmd == CMD_ACK {
+                self.arrived(s.sn.wrapping_sub(self.first_sn) as usize, now);
+            } else if s.cmd == CMD_PUSH {
+                self.note_incoming(s.sn, datagram.slice_ref(&s.bytes[SEGMENT_HEADER_LEN..]));
+            }
+        }
+        if self.delivered == before {
+            return;
+        }
+        self.tail_probes = 0;
+        if let Some(newest) = self.newest_arrived {
+            let slack = REORDER.max(self.srtt.unwrap_or_default() / 8);
+            for i in 0..self.sent.len() {
+                if self.sent[i].state == State::OnTheWay && self.sent[i].at + slack <= newest {
+                    self.mark_lost(i);
+                }
+            }
+        }
+        self.count_losses(now);
+    }
+
+    fn tell(&self) -> u8 {
+        KNOWS_REPAIR | (self.loss_in * 100.0).ceil().min(100.0) as u8
+    }
+
+    fn note_incoming(&mut self, sn: u32, data: Bytes) {
+        let ahead = sn.wrapping_sub(self.next_in);
+        if ahead < 1024 {
+            self.missed_in += ahead;
+            self.came_in += 1;
+            self.next_in = sn.wrapping_add(1);
+            let all = self.missed_in + self.came_in;
+            if all >= 100 || self.loss_in == 0.0 && self.missed_in >= 3 {
+                let now_lost = self.missed_in as f64 / all as f64;
+                self.loss_in = if self.loss_in == 0.0 { now_lost } else { self.loss_in * 0.7 + now_lost * 0.3 };
+                self.missed_in = 0;
+                self.came_in = 0;
+            }
+        }
+        if self.told_loss.is_none() {
+            // An end that knows no repair packets will not send any.
+            return;
+        }
+        self.remembered.insert(sn, data);
+        if self.remembered.len() > 2 * REMEMBERED as usize {
+            let next = self.next_in;
+            self.remembered.retain(|&sn, _| next.wrapping_sub(sn) as i32 <= REMEMBERED as i32);
+        }
+    }
+
+    fn count_losses(&mut self, now: Instant) {
+        let (sent, lost) = (self.counted_sent, self.counted_lost);
+        let ratio = lost as f64 / sent.max(1) as f64;
+        // The other end knows better, if it can tell.
+        let told = self.told_loss.is_some();
+        if !told && !self.lossy && lost >= 3 && ratio >= 0.02 {
+            self.lossy = true;
+        }
+        if now.saturating_duration_since(self.counted_since) > Duration::from_secs(10) && sent >= 200 {
+            self.loss = ratio;
+            if !told {
+                // Second copies hide most losses, so what is still seen is far less than the truth.
+                self.lossy = ratio >= if self.lossy { 0.002 } else { 0.02 };
+            }
+            self.counted_since = now;
+            self.counted_sent = 0;
+            self.counted_lost = 0;
+        }
+    }
+
+    fn arrived(&mut self, i: usize, now: Instant) {
+        let Some(s) = self.sent.get_mut(i) else {
+            return;
+        };
+        if s.state == State::Arrived || s.state == State::Unseen {
+            return;
+        }
+        if s.state == State::OnTheWay {
+            self.on_the_way = self.on_the_way.saturating_sub(s.len());
+        }
+        s.state = State::Arrived;
+        let (at, times, app_limited) = (s.at, s.times, s.app_limited);
+        let (delivered_then, then) = (s.delivered, s.delivered_at);
+        let sending = at.saturating_duration_since(s.first_sent_at);
+        self.delivered += s.len();
+        self.delivered_at = now;
+        let took = now.saturating_duration_since(at).max(Duration::from_millis(1));
+        // Of a segment sent more than once, an early confirmation belongs to an earlier copy.
+        let clear = times == 1 || self.rtt_min.map_or(false, |m| took >= m);
+        if !clear {
+            return;
+        }
+        self.newest_arrived = Some(self.newest_arrived.map_or(at, |n| n.max(at)));
+        if times == 1 {
+            self.note_round_trip(took, app_limited, now);
+        }
+        let new_round = delivered_then >= self.round_ends;
+        if new_round {
+            self.round += 1;
+            self.round_ends = self.delivered;
+        }
+        self.first_sent_at = at;
+        let rtt_min = self.rtt_min.unwrap_or(took);
+        // Confirmations come in batches; the time it took to send is then the honest measure.
+        let over = now.saturating_duration_since(then).max(sending).max(rtt_min).as_secs_f64();
+        let rate = (self.delivered - delivered_then) as f64 / over;
+        if !app_limited || rate >= self.rate() {
+            while self.rates.back().map_or(false, |r| r.1 <= rate) {
+                self.rates.pop_back();
+            }
+            self.rates.push_back((self.round, rate));
+            while self.rates.front().map_or(false, |r| r.0 + 10 < self.round) {
+                self.rates.pop_front();
+            }
+        }
+        if new_round && !self.filled && !app_limited {
+            if self.rate() >= self.full_rate * 1.25 {
+                self.full_rate = self.rate();
+                self.full_rounds = 0;
+            } else {
+                self.full_rounds += 1;
+                self.filled = self.full_rounds >= 3;
+            }
+        }
+        if now.saturating_duration_since(self.phase_at) >= rtt_min {
+            self.phase_at = now;
+            self.phase = (self.phase + 1) % 8;
+        }
+    }
+
+    fn note_round_trip(&mut self, rtt: Duration, app_limited: bool, now: Instant) {
+        match (self.srtt, self.rtt_min) {
+            (Some(srtt), Some(_)) => {
+                let off = if rtt > srtt { rtt - srtt } else { srtt - rtt };
+                self.rttvar = (self.rttvar * 3 + off) / 4;
+                self.srtt = Some((srtt * 7 + rtt) / 8);
+            }
+            _ => {
+                self.srtt = Some(rtt);
+                self.rttvar = rtt / 8;
+            }
+        }
+        if let Some((_, best)) = &mut self.rtt_probe {
+            *best = Some(best.map_or(rtt, |b| b.min(rtt)));
+        }
+        if self.rtt_min.map_or(true, |m| rtt <= m) {
+            self.rtt_min = Some(rtt);
+            self.rtt_min_at = now;
+        } else if self.rtt_probe.is_none() && now.saturating_duration_since(self.rtt_min_at) > RTT_MIN_AGE {
+            if app_limited {
+                // The line is not full, so this is what the round trip is by now.
+                self.rtt_min = Some(rtt);
+                self.rtt_min_at = now;
+            } else {
+                let until = now + self.srtt.unwrap_or(rtt) + Duration::from_millis(200);
+                self.rtt_probe = Some((until, None));
+            }
+        }
+    }
+}
+
+/// Rebuilding lost packets: a Reed-Solomon code over bytes. Any `m` repair packets of a group
+/// bring back any `m` of its segments.
+mod repair {
+    /// Repair packets for one group at most.
+    pub const MOST: usize = 12;
+
+    struct Tables {
+        exp: [u8; 512],
+        log: [u8; 256],
+    }
+
+    static TABLES: Tables = tables();
+
+    const fn tables() -> Tables {
+        let (mut exp, mut log) = ([0u8; 512], [0u8; 256]);
+        let (mut i, mut x) = (0, 1u16);
+        while i < 255 {
+            exp[i] = x as u8;
+            exp[i + 255] = x as u8;
+            log[x as usize] = i as u8;
+            x <<= 1;
+            if x & 0x100 != 0 {
+                x ^= 0x11d;
+            }
+            i += 1;
+        }
+        Tables { exp, log }
+    }
+
+    fn mul(a: u8, b: u8) -> u8 {
+        if a == 0 || b == 0 {
+            return 0;
+        }
+        TABLES.exp[TABLES.log[a as usize] as usize + TABLES.log[b as usize] as usize]
+    }
+
+    fn inv(a: u8) -> u8 {
+        TABLES.exp[255 - TABLES.log[a as usize] as usize]
+    }
+
+    /// The factor of segment `i` in repair packet `which`: 1 / (x + y) with x and y from separate
+    /// ranges, so that every square part of the matrix can be inverted.
+    fn factor(which: u8, i: usize) -> u8 {
+        inv((128 + which) ^ i as u8)
+    }
+
+    /// to += k * from, where `from` may be shorter.
+    fn add(to: &mut [u8], from: &[u8], k: u8) {
+        if k == 0 {
+            return;
+        }
+        let k = TABLES.log[k as usize] as usize;
+        for (t, &f) in to.iter_mut().zip(from) {
+            if f != 0 {
+                *t ^= TABLES.exp[k + TABLES.log[f as usize] as usize];
+            }
+        }
+    }
+
+    /// A segment takes part as its length (2 bytes) and its data, filled up with zeros.
+    fn add_segment(to: &mut [u8], data: &[u8], k: u8) {
+        add(to, &(data.len() as u16).to_le_bytes(), k);
+        add(&mut to[2..], data, k);
+    }
+
+    /// Repair packets for `n` segments so that too many of all packets are rarely lost: once in a
+    /// hundred groups, or in five hundred small ones, where more of them cost next to nothing.
+    pub fn how_many(n: usize, len: usize, loss: f64) -> usize {
+        let often_enough = if n * len <= 1500 { 0.998 } else { 0.99 };
+        // Losses come in bursts, so count on a little more than the average.
+        let p = (loss * 1.2).clamp(0.0, 0.5);
+        let most = MOST.min(n + 3);
+        for r in 1..most {
+            let all = n + r;
+            let mut one = (1.0 - p).powi(all as i32);
+            let mut fine = one;
+            for lost in 1..=r {
+                one *= (all - lost + 1) as f64 / lost as f64 * p / (1.0 - p);
+                fine += one;
+            }
+            if fine >= often_enough {
+                return r;
+            }
+        }
+        most
+    }
+
+    pub fn encode(data: &[impl AsRef<[u8]>], which: u8, len: usize) -> Vec<u8> {
+        let mut out = vec![0; len];
+        for (i, d) in data.iter().enumerate() {
+            add_segment(&mut out, d.as_ref(), factor(which, i));
+        }
+        out
+    }
+
+    /// The missing segments of a group, by their place in it. `None` when the packets do not fit
+    /// together.
+    pub fn decode(known: &[Option<&[u8]>], packets: &[(u8, &[u8])]) -> Option<Vec<(usize, Vec<u8>)>> {
+        let missing: Vec<usize> = (0..known.len()).filter(|&i| known[i].is_none()).collect();
+        let m = missing.len();
+        if m == 0 {
+            return Some(Vec::new());
+        }
+        let len = packets.first()?.1.len();
+        let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(m);
+        let mut used = Vec::with_capacity(m);
+        for &(which, packet) in packets {
+            if rows.len() == m {
+                break;
+            }
+            if packet.len() != len || used.contains(&which) {
+                continue;
+            }
+            used.push(which);
+            let mut rest = packet.to_vec();
+            for (i, data) in known.iter().enumerate() {
+                if let Some(data) = data {
+                    if data.len() + 2 > len {
+                        return None;
+                    }
+                    add_segment(&mut rest, data, factor(which, i));
+                }
+            }
+            rows.push((missing.iter().map(|&i| factor(which, i)).collect(), rest));
+        }
+        if rows.len() < m {
+            return None;
+        }
+        for c in 0..m {
+            let pivot = (c..m).find(|&r| rows[r].0[c] != 0)?;
+            rows.swap(c, pivot);
+            let k = inv(rows[c].0[c]);
+            let (row, rest) = &mut rows[c];
+            row.iter_mut().for_each(|x| *x = mul(*x, k));
+            rest.iter_mut().for_each(|x| *x = mul(*x, k));
+            for r in 0..m {
+                if r != c && rows[r].0[c] != 0 {
+                    let k = rows[r].0[c];
+                    let (row, rest) = rows[c].clone();
+                    add(&mut rows[r].0, &row, k);
+                    add(&mut rows[r].1, &rest, k);
+                }
+            }
+        }
+        let mut found = Vec::with_capacity(m);
+        for (i, (_, rest)) in missing.into_iter().zip(rows) {
+            let n = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+            if n + 2 > len {
+                return None;
+            }
+            found.push((i, rest[2..2 + n].to_vec()));
+        }
+        Some(found)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn any_loss_up_to_the_number_of_repair_packets_is_rebuilt() {
+            let mut x = 7u32;
+            let mut next = move || {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x
+            };
+            for n in 1..=12usize {
+                let data: Vec<Vec<u8>> =
+                    (0..n).map(|_| (0..1 + next() % 60).map(|_| next() as u8).collect()).collect();
+                let len = data.iter().map(|d| d.len()).max().unwrap() + 2;
+                let all: Vec<(u8, Vec<u8>)> =
+                    (0..MOST as u8).map(|w| (w, encode(&data, w, len))).collect();
+                for lost in 0u32..1 << n {
+                    let m = lost.count_ones() as usize;
+                    // Any m of the repair packets will do.
+                    let first = next() as usize;
+                    let packets: Vec<(u8, &[u8])> =
+                        (0..m).map(|i| (first + i * 5) % MOST).map(|i| (all[i].0, &all[i].1[..])).collect();
+                    let known: Vec<Option<&[u8]>> =
+                        (0..n).map(|i| (lost >> i & 1 == 0).then(|| &data[i][..])).collect();
+                    let found = decode(&known, &packets).unwrap();
+                    assert_eq!(found.len(), m);
+                    for (i, d) in found {
+                        assert_eq!(d, data[i], "n {n} lost {lost:b}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn more_loss_means_more_repair_packets() {
+            assert_eq!(how_many(1, 50, 0.02), 1);
+            assert!(how_many(12, 1178, 0.18) > how_many(12, 1178, 0.05));
+            assert!((1..=12).all(|n| how_many(n, 1178, 0.5) <= MOST));
+        }
+    }
+}
+
+struct Segment<'a> {
+    bytes: &'a [u8],
+    cmd: u8,
+    time: u32,
+    sn: u32,
+    /// The first number the sender of this segment still waits for.
+    expected: u32,
+}
+
+fn segments(datagram: &[u8]) -> impl Iterator<Item = Segment<'_>> {
+    let mut rest = datagram.get(HEADER_LEN..).unwrap_or(&[]);
+    std::iter::from_fn(move || {
+        let head = rest.get(..SEGMENT_HEADER_LEN)?;
+        let word = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+        let (cmd, time, sn, expected, len) = (head[4], word(8), word(12), word(16), word(20) as usize);
+        let bytes = rest.get(..SEGMENT_HEADER_LEN.checked_add(len)?)?;
+        rest = &rest[bytes.len()..];
+        Some(Segment { bytes, cmd, time, sn, expected })
+    })
+}
+
+/// Where the datagrams of one connection come from and go to.
+pub enum Net {
+    /// A socket of its own, connected to the other end.
+    Own(Arc<UdpSocket>),
+    /// The same, to a server that has not answered yet: a notice that nothing listens there is
+    /// final.
+    Server(Arc<UdpSocket>, AtomicBool),
+    /// One socket for all connections of a server; the datagrams of this one arrive in `inbox`.
+    Shared {
+        socket: Arc<UdpSocket>,
+        peer: SocketAddr,
+        inbox: mpsc::Receiver<BytesMut>,
+    },
+}
+
+impl Net {
+    pub fn to_server(socket: UdpSocket) -> Self {
+        Self::Server(Arc::new(socket), AtomicBool::new(false))
+    }
+
+    fn peer(&self) -> Option<SocketAddr> {
+        match self {
+            Net::Own(socket) | Net::Server(socket, _) => socket.peer_addr().ok(),
+            Net::Shared { peer, .. } => Some(*peer),
+        }
+    }
+
+    async fn send(&self, datagram: &[u8]) {
+        let result = match self {
+            Net::Own(socket) | Net::Server(socket, _) => socket.send(datagram).await,
+            Net::Shared { socket, peer, .. } => socket.send_to(datagram, *peer).await,
+        };
+        if let Err(err) = result {
+            self.failed(err).await;
+        }
+    }
+
+    /// `None` when nothing can arrive any more.
+    async fn recv(&mut self) -> Option<BytesMut> {
+        let socket = match self {
+            Net::Own(socket) | Net::Server(socket, _) => socket,
+            Net::Shared { inbox, .. } => return inbox.recv().await,
+        };
+        let mut buf = BytesMut::zeroed(1500);
+        match socket.recv(&mut buf).await {
+            Ok(n) => buf.truncate(n),
+            Err(err) => {
+                buf.clear();
+                self.failed(err).await;
+            }
+        }
+        Some(buf)
+    }
+
+    /// An error is an unreachable notice from the network, routine while a direct connection
+    /// forms: it counts as a lost packet. The pause keeps a broken socket from spinning.
+    async fn failed(&self, err: io::Error) {
+        if let Net::Server(_, refused) = self {
+            if matches!(err.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset) {
+                refused.store(true, Ordering::Relaxed);
+            }
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+
+    fn refused(&self) -> bool {
+        matches!(self, Net::Server(_, refused) if refused.load(Ordering::Relaxed))
+    }
+}
+
+/// KCP must not limit or repeat much by itself: both are decided here.
+pub fn kcp_config(conv: u32) -> KcpConfig {
+    let mut config = KcpConfig::new_turbo(conv);
+    config.nodelay = Some(0);
+    config.resend = Some(0);
+    config
+}
+
+/// Opens a connection over `net`, as the side that calls or as the one that is called. The stream
+/// behaves like a TCP one: dropping it still delivers what was written, and reading fails once the
+/// other end has closed or fallen silent.
+pub async fn open(net: Net, limits: Limits, call: bool, within: Duration) -> ResultType<LinkStream> {
+    let mut endpoint = KcpEndpoint::new();
+    endpoint.set_kcp_config_factory(Box::new(kcp_config));
+    endpoint.run().await;
+    let output = endpoint.output_receiver().ok_or_else(|| anyhow!("no KCP output"))?;
+    let link = Link::start(limits, net, endpoint.input_sender(), output);
+    let greeted = async {
+        if call {
+            endpoint.connect(within, 0, 0, Bytes::new()).await
+        } else {
+            endpoint.accept().await
+        }
+    };
+    let id = tokio::select! {
+        id = timeout(within, greeted) => id??,
+        _ = link.ended.notified() => bail!("nobody answers there"),
+    };
+    let kcp = KcpStream::new(&endpoint, id).ok_or_else(|| anyhow!("no KCP stream"))?;
+    let stream = link.stream(kcp);
+    tokio::spawn(keep(endpoint, id, link));
+    Ok(stream)
+}
+
+/// Holds what a stream needs until it is done with.
+async fn keep(endpoint: KcpEndpoint, id: ConnId, link: Link) {
+    let mut let_go = None;
+    loop {
+        sleep(Duration::from_millis(500)).await;
+        match endpoint.peer_silent_for(&id) {
+            Some(silent) if silent < SILENCE => {}
+            Some(silent) => {
+                log::info!("UDP with {}: no answer for {silent:?}, giving up", link.peer);
+                break;
+            }
+            // Closed by both ends.
+            None => break,
+        }
+        let (dead, closing) = {
+            let c = link.lock();
+            (c.dead, c.closing)
+        };
+        if dead || closing && let_go.get_or_insert_with(Instant::now).elapsed() >= LINGER {
+            break;
+        }
+    }
+    link.stop();
+}
+
+/// One connection's sending rules, shared by its stream and the task that moves its datagrams.
+/// The task ends when `stop` is called or the KCP endpoint is gone.
+#[derive(Clone)]
+pub struct Link {
+    control: Arc<Mutex<Control>>,
+    changed: Arc<Notify>,
+    ended: Arc<Notify>,
+    writers: mpsc::Sender<WriteHalf<KcpStream>>,
+    /// The other end, for the log.
+    peer: Arc<str>,
+}
+
+impl Link {
+    /// Starts moving datagrams between KCP and the network.
+    pub fn start(
+        limits: Limits,
+        net: Net,
+        input: mpsc::Sender<KcpPacket>,
+        output: mpsc::Receiver<KcpPacket>,
+    ) -> Self {
+        let (writers, writer) = mpsc::channel(1);
+        let peer = net.peer().map_or("?".to_owned(), |addr| addr.to_string());
+        let link = Self {
+            control: Arc::new(Mutex::new(Control::new(limits))),
+            changed: Arc::new(Notify::new()),
+            ended: Arc::new(Notify::new()),
+            writers,
+            peer: peer.into(),
+        };
+        tokio::spawn(link.clone().run(net, input, output, writer));
+        link
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Control> {
+        self.control.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ends the connection's work at once; what is still queued is dropped.
+    pub fn stop(&self) {
+        let writer = {
+            let mut c = self.lock();
+            c.dead = true;
+            c.take_writer(Instant::now())
+        };
+        self.changed.notify_one();
+        if let Some(w) = writer {
+            w.wake();
+        }
+    }
+
+    /// One line for the log: the line as seen from this end.
+    pub fn describe(&self) -> String {
+        let c = self.lock();
+        format!(
+            "round trip {} ms, up to {:.0} kB/s, lost on the way out {:.0} %, in {:.0} %, {} rebuilt",
+            c.rtt_min.map_or(0, |r| r.as_millis()),
+            c.rate() / 1024.0,
+            c.told_loss.unwrap_or(c.loss) * 100.0,
+            c.loss_in * 100.0,
+            c.rebuilt
+        )
+    }
+
+    /// The byte stream the program reads and writes.
+    pub fn stream(&self, kcp: KcpStream) -> LinkStream {
+        let (reader, writer) = tokio::io::split(kcp);
+        self.writers.try_send(writer).ok();
+        self.changed.notify_one();
+        LinkStream { link: self.clone(), reader }
+    }
+
+    async fn run(
+        self,
+        mut net: Net,
+        input: mpsc::Sender<KcpPacket>,
+        mut output: mpsc::Receiver<KcpPacket>,
+        mut writers: mpsc::Receiver<WriteHalf<KcpStream>>,
+    ) {
+        let mut copies: VecDeque<(Instant, BytesMut)> = VecDeque::new();
+        let mut writer: Option<WriteHalf<KcpStream>> = None;
+        while !net.refused() {
+            if writer.is_none() {
+                writer = writers.try_recv().ok();
+            }
+            let now = Instant::now();
+            while copies.front().map_or(false, |c| c.0 <= now) {
+                if let Some((_, datagram)) = copies.pop_front() {
+                    net.send(&datagram).await;
+                }
+            }
+            // Before the connection stands there is nothing to hand over, only greetings to pass on.
+            let (step, waker) = {
+                let mut c = self.lock();
+                let step = if writer.is_some() || c.finished || c.dead {
+                    c.next_step(now)
+                } else {
+                    Step::Wait(None)
+                };
+                (step, c.take_writer(now))
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+            let mut wake_at = copies.front().map(|c| c.0);
+            match step {
+                Step::Hand(chunk) => {
+                    if let Some(w) = writer.as_mut() {
+                        if w.write_all(&chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                    // Give KCP the chance to turn it into datagrams before going on.
+                    if let Ok(packet) = output.try_recv() {
+                        self.pass_on(packet, &net, &mut copies).await;
+                    }
+                    continue;
+                }
+                Step::Again(mut datagram, copy) => {
+                    datagram[13] = self.lock().tell();
+                    net.send(&datagram).await;
+                    if copy {
+                        copies.push_back((now + COPY_DELAY, datagram));
+                    }
+                    continue;
+                }
+                Step::Wait(at) => {
+                    wake_at = match (wake_at, at) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
+                Step::Finish => {
+                    if self.lock().dead {
+                        break;
+                    }
+                    // Everything is with KCP. Closing its writer sends the end mark once all of it
+                    // is confirmed; until then this loop keeps repeating what is lost.
+                    if let Some(mut w) = writer.take() {
+                        w.shutdown().await.ok();
+                    }
+                    continue;
+                }
+            }
+            tokio::select! {
+                packet = output.recv() => {
+                    let Some(packet) = packet else { break };
+                    self.pass_on(packet, &net, &mut copies).await;
+                }
+                datagram = net.recv() => {
+                    let Some(datagram) = datagram else { break };
+                    if datagram.len() < HEADER_LEN {
+                        continue;
+                    }
+                    if let Net::Server(socket, _) = &net {
+                        // It answers, so from now on such a notice is a passing trouble.
+                        net = Net::Own(socket.clone());
+                    }
+                    // The library keeps what it is given for itself, so it gets a copy.
+                    let kept = Bytes::copy_from_slice(&datagram);
+                    let rebuilt = {
+                        let mut c = self.lock();
+                        c.on_input(&kept, Instant::now());
+                        if kept[12] == FLAG_REPAIR {
+                            c.on_repair(kept.clone())
+                        } else {
+                            let mut rebuilt = Vec::new();
+                            for s in segments(&kept).filter(|s| s.cmd == CMD_PUSH) {
+                                rebuilt.append(&mut c.rebuild(s.sn));
+                            }
+                            rebuilt
+                        }
+                    };
+                    let mut gone = kept[12] != FLAG_REPAIR && input.send(datagram.into()).await.is_err();
+                    for datagram in rebuilt {
+                        gone |= input.send(datagram.into()).await.is_err();
+                    }
+                    if gone {
+                        break;
+                    }
+                }
+                _ = sleep_until(wake_at.unwrap_or(now)), if wake_at.is_some() => {}
+                _ = self.changed.notified() => {}
+            }
+        }
+        self.stop();
+        self.ended.notify_one();
+        // Nothing to tell about an attempt that led to no connection.
+        if self.lock().handed > 0 {
+            log::info!("UDP with {} ended: {}", self.peer, self.describe());
+        }
+    }
+
+    async fn pass_on(&self, packet: KcpPacket, net: &Net, copies: &mut VecDeque<(Instant, BytesMut)>) {
+        let now = Instant::now();
+        let (out, repairs, tell) = {
+            let mut c = self.lock();
+            (c.on_output(packet.inner(), now), c.repair_packets(now), c.tell())
+        };
+        if let Some((mut datagram, copy)) = out {
+            datagram[13] = tell;
+            net.send(&datagram).await;
+            if copy {
+                copies.push_back((now + COPY_DELAY, datagram));
+            }
+        }
+        for mut datagram in repairs {
+            datagram[13] = tell;
+            net.send(&datagram).await;
+        }
+    }
+}
+
+pub struct LinkStream {
+    link: Link,
+    reader: ReadHalf<KcpStream>,
+}
+
+impl AsyncRead for LinkStream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for LinkStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let mut c = self.link.lock();
+        if c.dead || c.closing {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if !c.may_accept(Instant::now()) {
+            c.writer = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        c.queue.push_back(Bytes::copy_from_slice(buf));
+        c.queued += buf.len() as u64;
+        drop(c);
+        self.link.changed.notify_one();
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.link.lock().closing = true;
+        self.link.changed.notify_one();
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for LinkStream {
+    fn drop(&mut self) {
+        self.link.lock().closing = true;
+        self.link.changed.notify_one();
+    }
+}
+''',
+    "src/zy_relay.rs": r'''//! ZyDesk: the way to the relay. TCP as always when the line is short. On a long line UDP is tried
+//! as well and preferred, because zy_link.rs copes with lost packets far better than TCP does; a
+//! relay or a network that knows no UDP leaves it at TCP.
+
+use crate::zy_link::{self, Net};
+use hbb_common::{
+    anyhow::anyhow,
+    bail,
+    config::{use_ws, Config, CONNECT_TIMEOUT},
+    log,
+    socket_client::{connect_tcp, ipv4_to_ipv6},
+    tcp::FramedStream,
+    tokio::{
+        self,
+        net::UdpSocket,
+        time::{sleep, sleep_until, timeout, Duration, Instant},
+    },
+    udp::FramedSocket,
+    ResultType, Stream,
+};
+use std::sync::Arc;
+/// TCP that connects faster than this has a short line, where it recovers quickly by itself.
+const LONG_LINE: Duration = Duration::from_millis(80);
+/// How long a connection that is ready waits for a better one that is still being tried.
+pub const GIVE_WAY: Duration = Duration::from_millis(1500);
+const UDP_TIMEOUT: Duration = Duration::from_secs(5);
+const RECEIVE_BUFFER: usize = 1024 * 1024;
+
+/// For a direct TCP connection that stands: waits a moment when its line is long and UDP is being
+/// tried as well. `began` is when connecting started.
+pub async fn give_way_to_udp(began: Instant) {
+    if began.elapsed() >= LONG_LINE && crate::common::get_udp_punch_enabled() {
+        sleep(GIVE_WAY).await;
+    }
+}
+
+/// A connection to the relay, and what to call it: "Relay" is TCP.
+pub async fn connect(relay_server: String, ipv4: bool) -> ResultType<(Stream, &'static str)> {
+    let mut tcp = Box::pin(connect_tcp(
+        ipv4_to_ipv6(relay_server.clone(), ipv4),
+        CONNECT_TIMEOUT,
+    ));
+    if use_ws() {
+        return Ok((tcp.await?, "WebSocket"));
+    }
+    if Config::is_proxy()
+        || crate::common::is_udp_disabled()
+        || !crate::common::get_udp_punch_enabled()
+    {
+        return Ok((tcp.await?, "Relay"));
+    }
+    let started = Instant::now();
+    if let Ok(connected) = timeout(LONG_LINE, &mut tcp).await {
+        return Ok((connected?, "Relay"));
+    }
+    let mut udp = Box::pin(connect_udp(&relay_server));
+    let mut udp_failed = false;
+    let mut over_tcp = None;
+    let mut until = started + Duration::from_millis(CONNECT_TIMEOUT);
+    loop {
+        tokio::select! {
+            connected = &mut udp, if !udp_failed => match connected {
+                Ok(stream) => {
+                    log::info!("relay over UDP, {:?} used", started.elapsed());
+                    return Ok((stream, "UDP"));
+                }
+                Err(err) => {
+                    log::info!("no relay over UDP: {err}");
+                    udp_failed = true;
+                    match over_tcp.take() {
+                        Some(Ok(stream)) => return Ok((stream, "Relay")),
+                        Some(Err(err)) => return Err(err),
+                        None => {}
+                    }
+                }
+            },
+            connected = &mut tcp, if over_tcp.is_none() => {
+                if udp_failed {
+                    return Ok((connected?, "Relay"));
+                }
+                if connected.is_ok() {
+                    until = Instant::now() + GIVE_WAY;
+                }
+                over_tcp = Some(connected);
+            }
+            _ = sleep_until(until) => {
+                log::info!("no answer from the relay over UDP, TCP is used");
+                match over_tcp {
+                    Some(connected) => return Ok((connected?, "Relay")),
+                    None => bail!("Timeout"),
+                }
+            }
+        }
+    }
+}
+
+/// A socket like this one, with room for what arrives while the program is busy. The usual 64 kB
+/// hold some fifty packets, and what does not fit is lost.
+pub async fn roomy(socket: Arc<UdpSocket>) -> Arc<UdpSocket> {
+    let Ok(mut addr) = socket.local_addr() else {
+        return socket;
+    };
+    addr.set_port(0);
+    match FramedSocket::new_reuse(addr, false, RECEIVE_BUFFER).await {
+        Ok(FramedSocket::Direct(framed)) => Arc::new(framed.into_inner()),
+        _ => socket,
+    }
+}
+
+async fn connect_udp(relay_server: &str) -> ResultType<Stream> {
+    let addr = tokio::net::lookup_host(relay_server)
+        .await?
+        .min_by_key(|addr| addr.is_ipv6())
+        .ok_or_else(|| anyhow!("no address for the relay"))?;
+    let any = Config::get_any_listen_addr(addr.is_ipv4());
+    let FramedSocket::Direct(framed) = FramedSocket::new_reuse(any, false, RECEIVE_BUFFER).await?
+    else {
+        bail!("not a plain UDP socket");
+    };
+    let socket = framed.into_inner();
+    socket.connect(addr).await?;
+    let local_addr = socket.local_addr()?;
+    let stream =
+        zy_link::open(Net::to_server(socket), zy_link::CLIENT, true, UDP_TIMEOUT).await?;
+    Ok(Stream::Tcp(FramedStream::from(stream, local_addr)))
+}
+''',
+}
 
 CN_ANCHOR = "    ].iter().cloned().collect();\n"
 
@@ -4598,13 +6913,20 @@ def main():
         binaries.append((full, data))
         print(f"{path}: {what}")
 
+    for path in NEW_FILES:
+        if os.path.exists(os.path.join(ROOT, path)):
+            fail(f"{path}: 这个文件已经有了（官方加了同名的文件，或者这个脚本已经运行过一次；脚本需要更新）")
+
     for path, (text, crlf) in files.items():
         write(path, text, crlf)
+    for path, text in NEW_FILES.items():
+        write(path, text, False)
+        print(f"{path}: 新文件")
     for full, data in binaries:
         with open(full, "wb") as f:
             f.write(data)
     print(f"改动完成（脚本版本 {UI_VERSION}，软件版本 {version}，自动升级{'已启用' if update_enabled else '未启用'}）："
-          f"{len(PATCHES)} 处代码，共 {len(files)} 个文件，另有 {len(binaries)} 个图片文件")
+          f"{len(PATCHES)} 处代码，共 {len(files)} 个文件，另有 {len(NEW_FILES)} 个新文件、{len(binaries)} 个图片文件")
 
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
