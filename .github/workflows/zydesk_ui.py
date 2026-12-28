@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 改动脚本（版本 12）。
+"""ZyDesk 改动脚本（版本 14）。
 
 编译时由 my-windows-build.yml 调用，直接修改官方源码：
   1. 主色从蓝色改成青绿色
@@ -118,6 +118,13 @@
        每帧的数据相应减少，总流量不变；画面停下来时马上恢复，文字照样清楚
      - 日志里每隔一段时间写一行各步的用时（以 smooth: 开头），画面不顺时看它就知道慢在哪一步
      - 第一次连接某台电脑时，直连试 4 到 6 秒不通就改走中继，以前要等 18 秒
+ 31. （版本 14；版本 13 作废）直连时画面更顺，主要针对同一个国家里的两台电脑：
+     - 线路上丢一个包，以前要等 50 毫秒左右才补上，这期间画面停住。现在往返 60 毫秒以内的
+       线路总是随画面多发少量“修复包”，丢了当场还原；还缺的，收到的一方马上来要。
+       线路没有余量时（多发会造成排队）自动停发。往返 60 毫秒以上的线路和以前一样
+     - 直连时 UDP 和 TCP 都通的，优先用 UDP（以前只有远线路才这样）；同一个局域网仍用 TCP
+     - 控制端按画面抓到的时间间隔来显示：大的画面到得晚、小的到得早，以前一到就显示，
+       看着时停时跳。停顿之后的第一张总是立刻显示；连续滑动时最多多等 25 毫秒，平均约 5 毫秒
 
 每一处都是“找到原文 -> 换成新文”。原文找不到、或者次数不对时，脚本会报错停下，
 不会编出改了一半的东西。它只改这次编译用的临时副本，不改仓库里的源码。
@@ -139,7 +146,7 @@ import os
 import re
 import sys
 
-UI_VERSION = "12"
+UI_VERSION = "14"
 
 ROOT = os.environ.get("ZY_ROOT", ".")
 
@@ -5701,6 +5708,74 @@ patch(BUILD_PY, "编译前，先让 Intel 显卡的编码器快起来", r"""    
 """)
 
 
+# ---------------------------------------------------------------- 9k. 直连时画面更顺（版本 14）
+#
+# 传输的部分在 src/zy_link.rs 和 src/zy_relay.rs 里，按时间间隔显示的部分是 src/zy_smooth.rs 里的
+# Play；这里是把它接到原来的代码上。
+
+patch(RS_VIDEO, "画面节奏：每张画面带上真正抓到它的时间（一）", r"""        let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
+        let res = match c.frame(spf) {
+            Ok(frame) => {
+                repeat_encode_counter = 0;
+                let captured = Instant::now();
+""", r"""        let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
+        // ZyDesk: the viewer shows the pictures at the pace of these times, so they have to tell when
+        // the picture was there, not when waiting for it began.
+        let ms = ms.max(last_ms + 1);
+        let res = match c.frame(spf) {
+            Ok(frame) => {
+                repeat_encode_counter = 0;
+                let captured = Instant::now();
+                let ms = ms.max((captured - start).as_millis() as i64);
+                last_ms = ms;
+""")
+
+patch(RS_VIDEO, "画面节奏：每张画面带上真正抓到它的时间（二）", r"""    let mut quality = video_qos.ratio();
+    let record_incoming = config::option2bool(
+""", r"""    let mut quality = video_qos.ratio();
+    let mut last_ms = -1i64;
+    let record_incoming = config::option2bool(
+""")
+
+patch(RS_CLIENT, "画面节奏：控制端也要能准确地等几毫秒", r"""        #[cfg(windows)]
+        sync_cpu_usage();
+        get_hwcodec_config();
+        let mut video_handler = None;
+""", r"""        #[cfg(windows)]
+        sync_cpu_usage();
+        get_hwcodec_config();
+        // ZyDesk: see `Play`; waits of a few milliseconds, here and in zy_link.rs, need the other.
+        let _short_waits = crate::zy_smooth::Session::begin();
+        let mut play = crate::zy_smooth::Play::default();
+        let mut video_handler = None;
+""")
+
+patch(RS_CLIENT, "画面节奏：按抓到画面的时间间隔来显示（一）", r"""                            let format_changed = handler.decoder.format() != format;
+                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                                Ok(true) => {
+                                    video_callback(
+""", r"""                            let format_changed = handler.decoder.format() != format;
+                            let taken = crate::zy_smooth::taken(&vf);
+                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                                Ok(true) => {
+                                    let decoded = start.elapsed();
+                                    let waiting = video_queue.read().unwrap().len();
+                                    play.wait(taken, waiting);
+                                    let start = std::time::Instant::now();
+                                    video_callback(
+""")
+
+patch(RS_CLIENT, "画面节奏：按抓到画面的时间间隔来显示（二）", r"""                                        &fps,
+                                        format_changed,
+                                        start.elapsed(),
+                                        &mut count,
+""", r"""                                        &fps,
+                                        format_changed,
+                                        decoded + start.elapsed(),
+                                        &mut count,
+""")
+
+
 # ---------------------------------------------------------------- 10. 中文翻译
 
 # 界面代码里写的是英文（左边），中文界面显示右边；别的语言显示英文原文。
@@ -6049,19 +6124,23 @@ NPkoAAAAAElFTkSuQmCC
 #
 # src/zy_link.rs 和服务器程序里的是同一个文件（服务器的在 zydesk_server.py 里）。
 NEW_FILES = {
-    "src/zy_link.rs": r'''//! Carries a session over UDP on long lines that lose packets, on top of the KCP code the direct
-//! connections already use. KCP keeps the order and confirms what arrived; this file decides when
-//! to send and what to send again:
+    "src/zy_link.rs": r'''//! Carries a session over UDP, on top of the KCP code the direct connections already use. It is made
+//! for lines that lose packets, long ones and short ones. KCP keeps the order and confirms what
+//! arrived; this file decides when to send and what to send again:
 //!
 //! - the amount on the way and the pace follow what the line really delivers, so that a narrow
 //!   line is filled but not flooded and the program is held back before seconds of pictures pile up;
 //! - a packet counts as lost once packets sent clearly later have arrived, not after a fixed wait,
 //!   so that a line that merely became slower is not loaded with everything twice;
 //! - while the line loses packets and has room, every small group of packets is followed by a few
-//!   repair packets, from which the other end rebuilds what was lost without another round trip.
+//!   repair packets, from which the other end rebuilds what was lost without another round trip;
+//! - on a short line one lost packet is the difference between a picture that moves evenly and one
+//!   that stops for a moment. There the repair packets always come along, and the other end asks at
+//!   once for what is missing all the same.
 //!
 //! On the wire this is plain KCP: the other end may be a version without this file. That one gets
-//! plain second copies instead of repair packets, which it would not know.
+//! plain second copies instead of repair packets, which it would not know. A version of this file
+//! that cannot answer the question for missing packets takes no notice of it.
 //!
 //! The client and the server program each use their own part of this file.
 #![allow(dead_code)]
@@ -6121,12 +6200,30 @@ const DATAGRAM_LEN: usize = HEADER_LEN + SEGMENT_HEADER_LEN + MSS as usize;
 const MAX_KEPT: u64 = 960;
 const MAX_WINDOW: u64 = 900 * MSS;
 const MIN_WINDOW: u64 = 16 * MSS;
+/// A round trip below this makes a line a short one.
+const SHORT: Duration = Duration::from_millis(60);
+/// How long the repair packets may take before the other end is asked for what is missing, how often
+/// it is asked, and for how many packets at once.
+const ASK_AFTER: Duration = Duration::from_millis(3);
+const ASK_TIMES: u8 = 3;
+const ASK_FOR: usize = 64;
+/// Repair packets come along as if at least this share were lost.
+const LEAST_LOSS: f64 = 0.005;
+/// A line that is not full is empty again between two pictures: some round trips within this time
+/// are as quick as ever, give or take `NOISE`.
+const LATELY: Duration = Duration::from_millis(150);
+const NOISE: Duration = Duration::from_millis(5);
+const PATIENCE: Duration = Duration::from_millis(300);
+const FIRST_WAIT: Duration = Duration::from_secs(4);
+const MOST_WAIT: Duration = Duration::from_secs(60);
 /// Timers can be 16 ms late on Windows; what was due meanwhile goes out at once.
 const CATCH_UP: Duration = Duration::from_millis(20);
 /// The other end confirms in batches every 10 ms, and a second copy comes `COPY_DELAY` later.
 const REORDER: Duration = Duration::from_millis(25);
 const COPY_DELAY: Duration = Duration::from_millis(12);
 const EXTRA_BURST: f64 = 48.0 * 1024.0;
+/// On a short line repair packets may also take this part of what is sent.
+const EXTRA_PART: f64 = 0.4;
 /// Segments that share their repair packets, and what stands in front of a repair packet's data:
 /// first number 4, how many segments 1, which repair packet 1, window 2, time 4, expected 4.
 const MAX_GROUP: usize = 12;
@@ -6242,6 +6339,13 @@ struct Control {
     rtt_min: Option<Duration>,
     rtt_min_at: Instant,
     rtt_probe: Option<(Instant, Option<Duration>)>,
+    /// The quickest round trip since that moment, and in the same time before it.
+    lately: (Instant, Duration, Duration),
+    /// See `see_whether_easy`.
+    easy: bool,
+    easy_again: Instant,
+    easy_wait: Duration,
+    full_since: Option<Instant>,
     /// (round, bytes per second), highest first.
     rates: VecDeque<(u64, f64)>,
     round: u64,
@@ -6266,6 +6370,9 @@ struct Control {
     loss_in: f64,
     /// What the other end says about this direction, once it has shown that it can.
     told_loss: Option<f64>,
+    /// What has not come in yet although something later has: number, when to ask for it, and how
+    /// often that has been done.
+    missing: VecDeque<(u32, Instant, u8)>,
 
     // Repair packets.
     group_from: u32,
@@ -6331,6 +6438,11 @@ impl Control {
             rtt_min: None,
             rtt_min_at: now,
             rtt_probe: None,
+            lately: (now, Duration::ZERO, Duration::ZERO),
+            easy: false,
+            easy_again: now,
+            easy_wait: FIRST_WAIT,
+            full_since: None,
             rates: VecDeque::new(),
             round: 0,
             round_ends: 0,
@@ -6350,6 +6462,7 @@ impl Control {
             missed_in: 0,
             loss_in: 0.0,
             told_loss: None,
+            missing: VecDeque::new(),
             group_from: 0,
             remembered: HashMap::new(),
             repairs: VecDeque::new(),
@@ -6362,6 +6475,40 @@ impl Control {
 
     fn rate(&self) -> f64 {
         self.rates.front().map_or(0.0, |r| r.1)
+    }
+
+    fn short(&self) -> bool {
+        self.rtt_min.map_or(false, |rtt| rtt < SHORT)
+    }
+
+    /// Whether the repair packets always come along: on a short line, until it turns out that they
+    /// fill it. That is tried again after a while, each time a longer one.
+    fn see_whether_easy(&mut self, now: Instant) {
+        let quickest = self.lately.1.min(self.lately.2);
+        if !self.short() {
+            self.easy = false;
+        } else if quickest <= self.rtt_min.unwrap_or_default() + NOISE {
+            self.full_since = None;
+            self.easy = self.easy || now >= self.easy_again;
+        } else {
+            let since = *self.full_since.get_or_insert(now);
+            // A radio link that pauses for a moment looks the same, but not for so long.
+            if self.easy && now.saturating_duration_since(since) > PATIENCE {
+                self.easy = false;
+                let long_ago = now.saturating_duration_since(self.easy_again) > MOST_WAIT;
+                self.easy_wait = if long_ago { FIRST_WAIT } else { (self.easy_wait * 2).min(MOST_WAIT) };
+                self.easy_again = now + self.easy_wait;
+            }
+        }
+    }
+
+    /// How much later than a missing packet another one must have been sent, and arrived, before
+    /// the missing one counts as lost.
+    fn slack(&self) -> Duration {
+        match self.rtt_min {
+            Some(rtt) if rtt < SHORT => (rtt / 4).max(Duration::from_millis(5)),
+            _ => REORDER.max(self.srtt.unwrap_or_default() / 8),
+        }
     }
 
     /// In the network, or given to KCP and about to be.
@@ -6429,6 +6576,9 @@ impl Control {
             return None;
         }
         let wait = match self.srtt {
+            Some(srtt) if self.short() => {
+                srtt + (self.rttvar * 4).max(Duration::from_millis(12)) + self.slack()
+            }
             Some(srtt) => srtt + (self.rttvar * 4).max(Duration::from_millis(20)) + REORDER,
             None => Duration::from_millis(600),
         };
@@ -6525,13 +6675,16 @@ impl Control {
         self.next_send = from + Duration::from_secs_f64(n as f64 / self.pace());
     }
 
-    /// Whether the line can take `n` bytes beyond what is needed: only one that loses packets and
-    /// is far from full gets them.
+    /// Whether the line can take `n` bytes beyond what is needed: only one that loses packets, or an
+    /// easy one, and only if it is far from full.
     fn spare(&mut self, n: usize, now: Instant) -> bool {
         let since = now.saturating_duration_since(self.extra_budget_at).as_secs_f64();
         self.extra_budget_at = now;
         self.extra_budget = (self.extra_budget + since * self.limits.extra).min(EXTRA_BURST);
-        if !self.lossy || self.pipe() > self.window() * 3 / 4 || self.extra_budget < n as f64 {
+        if !(self.lossy || self.easy)
+            || self.pipe() > self.window() * 3 / 4
+            || self.extra_budget < n as f64
+        {
             return false;
         }
         self.extra_budget -= n as f64;
@@ -6547,7 +6700,8 @@ impl Control {
             return Vec::new();
         }
         let from = std::mem::replace(&mut self.group_from, self.next_sn);
-        let Some(loss) = self.told_loss.filter(|_| self.lossy && count <= MAX_GROUP) else {
+        let wanted = self.lossy || self.easy;
+        let Some(loss) = self.told_loss.filter(|_| wanted && count <= MAX_GROUP) else {
             return Vec::new();
         };
         let data: Vec<Bytes> = (0..count)
@@ -6560,7 +6714,7 @@ impl Control {
             return Vec::new();
         }
         let len = data.iter().map(|d| d.len()).max().unwrap_or(0) + 2;
-        let want = repair::how_many(count, len, loss);
+        let want = repair::how_many(count, len, loss.max(LEAST_LOSS), self.short());
         let time = self.time_out(now);
         let mut packets = Vec::with_capacity(want);
         for which in 0..want {
@@ -6588,14 +6742,18 @@ impl Control {
     }
 
     /// Takes a repair packet in; returns the segments that can be rebuilt with it.
-    fn on_repair(&mut self, datagram: Bytes) -> Vec<BytesMut> {
+    fn on_repair(&mut self, datagram: Bytes, now: Instant) -> Vec<BytesMut> {
         let head = HEADER_LEN + REPAIR_HEAD_LEN;
         if datagram.len() < head + 2 {
             return Vec::new();
         }
         let from = u32::from_le_bytes([datagram[14], datagram[15], datagram[16], datagram[17]]);
         let (count, which) = (datagram[18] as usize, datagram[19]);
-        if count == 0 || count > MAX_GROUP || which as usize >= repair::MOST {
+        if count == 0 {
+            self.on_asked(&datagram[head..], which as usize, now);
+            return Vec::new();
+        }
+        if count > MAX_GROUP || which as usize >= repair::MOST {
             return Vec::new();
         }
         // Everything of an old group has long been sent again.
@@ -6649,10 +6807,58 @@ impl Control {
             d.extend_from_slice(&(data.len() as u32).to_le_bytes());
             d.extend_from_slice(&data);
             self.remembered.insert(sn, data.into());
+            self.missing.retain(|m| m.0 != sn);
             self.rebuilt += 1;
             out.push(d);
         }
         out
+    }
+
+    /// The question for what is missing, once it is time for it. It looks like a repair packet for
+    /// no segments, which a version that does not know the question drops.
+    fn ask(&mut self, now: Instant) -> Option<BytesMut> {
+        if !self.missing.iter().any(|m| m.1 <= now) {
+            return None;
+        }
+        // The answer takes a round trip; ask again if it does not come.
+        let wait = self.srtt.unwrap_or(SHORT) + (self.rttvar * 2).max(Duration::from_millis(8));
+        let mut out = BytesMut::with_capacity(HEADER_LEN + REPAIR_HEAD_LEN + 4 * ASK_FOR);
+        out.extend_from_slice(&self.header);
+        out[12] = FLAG_REPAIR;
+        out.extend_from_slice(&[0; REPAIR_HEAD_LEN]);
+        let mut n = 0;
+        for m in self.missing.iter_mut().filter(|m| m.1 <= now).take(ASK_FOR) {
+            out.extend_from_slice(&m.0.to_le_bytes());
+            m.1 = now + wait;
+            m.2 += 1;
+            n += 1;
+        }
+        out[HEADER_LEN + 5] = n;
+        self.missing.retain(|m| m.2 < ASK_TIMES);
+        Some(out)
+    }
+
+    fn ask_at(&self) -> Option<Instant> {
+        self.missing.iter().map(|m| m.1).min()
+    }
+
+    /// The other end asks for `n` segments. Those of which a copy is still under way are left alone.
+    fn on_asked(&mut self, list: &[u8], n: usize, now: Instant) {
+        if !self.short() {
+            // On a long line the repair packets and the confirmations tell in time.
+            return;
+        }
+        let under_way = self.rtt_min.unwrap_or_default() * 3 / 4;
+        for sn in list.chunks_exact(4).take(n) {
+            let sn = u32::from_le_bytes([sn[0], sn[1], sn[2], sn[3]]);
+            let i = sn.wrapping_sub(self.first_sn) as usize;
+            let gone = |s: &Sent| {
+                s.state == State::OnTheWay && now.saturating_duration_since(s.at) >= under_way
+            };
+            if self.sent.get(i).map_or(false, gone) {
+                self.mark_lost(i);
+            }
+        }
     }
 
     /// Looks at a datagram KCP wants to send. Returns what should really go out, and whether a
@@ -6707,6 +6913,9 @@ impl Control {
                 self.emitted += len;
                 self.on_the_way += len;
                 self.last_sent_at = now;
+                if self.easy {
+                    self.extra_budget += len as f64 * EXTRA_PART;
+                }
             }
             out.extend_from_slice(s.bytes);
         }
@@ -6804,7 +7013,7 @@ impl Control {
             if s.cmd == CMD_ACK {
                 self.arrived(s.sn.wrapping_sub(self.first_sn) as usize, now);
             } else if s.cmd == CMD_PUSH {
-                self.note_incoming(s.sn, datagram.slice_ref(&s.bytes[SEGMENT_HEADER_LEN..]));
+                self.note_incoming(s.sn, datagram.slice_ref(&s.bytes[SEGMENT_HEADER_LEN..]), now);
             }
         }
         if self.delivered == before {
@@ -6812,7 +7021,7 @@ impl Control {
         }
         self.tail_probes = 0;
         if let Some(newest) = self.newest_arrived {
-            let slack = REORDER.max(self.srtt.unwrap_or_default() / 8);
+            let slack = self.slack();
             for i in 0..self.sent.len() {
                 if self.sent[i].state == State::OnTheWay && self.sent[i].at + slack <= newest {
                     self.mark_lost(i);
@@ -6826,9 +7035,16 @@ impl Control {
         KNOWS_REPAIR | (self.loss_in * 100.0).ceil().min(100.0) as u8
     }
 
-    fn note_incoming(&mut self, sn: u32, data: Bytes) {
+    fn note_incoming(&mut self, sn: u32, data: Bytes, now: Instant) {
         let ahead = sn.wrapping_sub(self.next_in);
-        if ahead < 1024 {
+        if ahead >= 1024 {
+            self.missing.retain(|m| m.0 != sn);
+        } else {
+            if ahead > 0 && self.told_loss.is_some() && self.short() {
+                for i in 0..ahead.min(ASK_FOR as u32) {
+                    self.missing.push_back((self.next_in.wrapping_add(i), now + ASK_AFTER, 0));
+                }
+            }
             self.missed_in += ahead;
             self.came_in += 1;
             self.next_in = sn.wrapping_add(1);
@@ -6932,6 +7148,12 @@ impl Control {
     }
 
     fn note_round_trip(&mut self, rtt: Duration, app_limited: bool, now: Instant) {
+        if now.saturating_duration_since(self.lately.0) > LATELY {
+            self.lately = (now, rtt, self.lately.1);
+        } else {
+            self.lately.1 = self.lately.1.min(rtt);
+        }
+        self.see_whether_easy(now);
         match (self.srtt, self.rtt_min) {
             (Some(srtt), Some(_)) => {
                 let off = if rtt > srtt { rtt - srtt } else { srtt - rtt };
@@ -7028,9 +7250,14 @@ mod repair {
     }
 
     /// Repair packets for `n` segments so that too many of all packets are rarely lost: once in a
-    /// hundred groups, or in five hundred small ones, where more of them cost next to nothing.
-    pub fn how_many(n: usize, len: usize, loss: f64) -> usize {
-        let often_enough = if n * len <= 1500 { 0.998 } else { 0.99 };
+    /// hundred groups, or in five hundred small ones, where more of them cost next to nothing. On a
+    /// short line, which mostly has room, once in a thousand.
+    pub fn how_many(n: usize, len: usize, loss: f64, short: bool) -> usize {
+        let often_enough = match (short, n * len <= 1500) {
+            (true, _) => 0.999,
+            (false, true) => 0.998,
+            (false, false) => 0.99,
+        };
         // Losses come in bursts, so count on a little more than the average.
         let p = (loss * 1.2).clamp(0.0, 0.5);
         let most = MOST.min(n + 3);
@@ -7155,9 +7382,11 @@ mod repair {
 
         #[test]
         fn more_loss_means_more_repair_packets() {
-            assert_eq!(how_many(1, 50, 0.02), 1);
-            assert!(how_many(12, 1178, 0.18) > how_many(12, 1178, 0.05));
-            assert!((1..=12).all(|n| how_many(n, 1178, 0.5) <= MOST));
+            assert_eq!(how_many(1, 50, 0.02, false), 1);
+            assert!(how_many(12, 1178, 0.18, false) > how_many(12, 1178, 0.05, false));
+            assert!((1..=12).all(|n| how_many(n, 1178, 0.5, true) <= MOST));
+            // A line that has lost nothing so far.
+            assert_eq!([1, 4, 12].map(|n| how_many(n, 1178, 0.005, true)), [1, 1, 2]);
         }
     }
 }
@@ -7415,7 +7644,18 @@ impl Link {
             if let Some(w) = waker {
                 w.wake();
             }
-            let mut wake_at = copies.front().map(|c| c.0);
+            let (question, ask_at) = {
+                let mut c = self.lock();
+                (c.ask(now).map(|q| (q, c.tell())), c.ask_at())
+            };
+            if let Some((mut datagram, tell)) = question {
+                datagram[13] = tell;
+                net.send(&datagram).await;
+            }
+            let mut wake_at = match (copies.front().map(|c| c.0), ask_at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             match step {
                 Step::Hand(chunk) => {
                     if let Some(w) = writer.as_mut() {
@@ -7473,9 +7713,10 @@ impl Link {
                     let kept = Bytes::copy_from_slice(&datagram);
                     let rebuilt = {
                         let mut c = self.lock();
-                        c.on_input(&kept, Instant::now());
+                        let now_in = Instant::now();
+                        c.on_input(&kept, now_in);
                         if kept[12] == FLAG_REPAIR {
-                            c.on_repair(kept.clone())
+                            c.on_repair(kept.clone(), now_in)
                         } else {
                             let mut rebuilt = Vec::new();
                             for s in segments(&kept).filter(|s| s.cmd == CMD_PUSH) {
@@ -7591,19 +7832,26 @@ use hbb_common::{
     ResultType, Stream,
 };
 use std::sync::Arc;
-/// TCP that connects faster than this has a short line, where it recovers quickly by itself.
+/// TCP that connects faster than this has a short line, where it recovers quickly by itself: soon
+/// enough for the way to the relay.
 const LONG_LINE: Duration = Duration::from_millis(80);
+/// And this fast it is only between two computers of the same network, which loses next to nothing.
+const SAME_NETWORK: Duration = Duration::from_millis(5);
 /// How long a connection that is ready waits for a better one that is still being tried.
 pub const GIVE_WAY: Duration = Duration::from_millis(1500);
+const GIVE_WAY_SHORT: Duration = Duration::from_millis(400);
 const UDP_TIMEOUT: Duration = Duration::from_secs(5);
 const RECEIVE_BUFFER: usize = 1024 * 1024;
 
-/// For a direct TCP connection that stands: waits a moment when its line is long and UDP is being
-/// tried as well. `began` is when connecting started.
+/// For a direct TCP connection that stands: waits a moment while UDP is being tried as well. With
+/// TCP every lost packet stops the picture for a moment, on a short line too; zy_link.rs makes it
+/// good before anyone sees it. `began` is when connecting started.
 pub async fn give_way_to_udp(began: Instant) {
-    if began.elapsed() >= LONG_LINE && crate::common::get_udp_punch_enabled() {
-        sleep(GIVE_WAY).await;
+    let took = began.elapsed();
+    if took < SAME_NETWORK || !crate::common::get_udp_punch_enabled() {
+        return;
     }
+    sleep(if took < LONG_LINE { GIVE_WAY_SHORT } else { GIVE_WAY }).await;
 }
 
 /// A connection to the relay, and what to call it: "Relay" is TCP.
@@ -7712,7 +7960,12 @@ async fn connect_udp(relay_server: &str) -> ResultType<Stream> {
 //!
 //! The other half is in libs/scrap/src/dxgi/mod.rs: a picture lent by Windows is copied and given
 //! back at once.
+//!
+//! And one for the computer that controls it:
+//!
+//! - `Play`: the pictures of a movement are shown at the pace at which they were taken.
 
+use base::message_proto::{video_frame, VideoFrame};
 use hbb_common::log;
 use scrap::CodecFormat;
 use std::{
@@ -8127,6 +8380,96 @@ impl Judge {
 
 fn ms(time: Duration) -> f32 {
     time.as_secs_f32() * 1000.0
+}
+
+/// Shows the pictures of a movement at the pace at which they were taken.
+///
+/// A big picture takes longer on its way than a small one, and a radio link holds everything back
+/// now and then. Shown as soon as they are there, the pictures of an even movement come unevenly,
+/// and that looks as if it stopped and jumped although not one is missing. But each of them tells
+/// when it was taken. So during a movement they are shown a little later than the quickest ones
+/// could be, all by the same amount: as much as most of them need, and never more than `MOST`.
+///
+/// The first picture after a rest is always shown at once, because that is the one that answers a
+/// click or a key; the delay then grows little by little.
+#[derive(Default)]
+pub struct Play {
+    /// When a picture was ready, less when it was taken; the clocks of both computers do not matter
+    /// because only the differences do. In ms, together with when that was.
+    ways: VecDeque<(Instant, f64)>,
+    /// How much later than the quickest the last pictures of movements were, in ms.
+    late: VecDeque<f64>,
+    begun: Option<Instant>,
+    last: i64,
+    /// How much later than the quickest pictures are shown now, and how much would be right.
+    delay: f64,
+    right: f64,
+}
+
+impl Play {
+    const MOST: f64 = 25.0; // ms
+    const GROWS: f64 = 4.0; // ms from picture to picture
+    const REST: i64 = 60; // ms: pictures closer together than this belong to one movement
+    const REMEMBER: Duration = Duration::from_secs(5);
+
+    /// Sleeps until the picture taken at `taken` is to be shown. `waiting`: how many others are
+    /// already there.
+    pub fn wait(&mut self, taken: Option<i64>, waiting: usize) {
+        let Some(taken) = taken else {
+            return;
+        };
+        if let Some(pause) = self.pause(taken, waiting, Instant::now()) {
+            std::thread::sleep(pause);
+        }
+    }
+
+    pub fn pause(&mut self, taken: i64, waiting: usize, now: Instant) -> Option<Duration> {
+        let begun = *self.begun.get_or_insert(now);
+        if taken < self.last {
+            // The other computer has begun anew.
+            self.ways.clear();
+            self.delay = 0.0;
+        }
+        let since = taken - self.last;
+        self.last = taken;
+        let way = now.saturating_duration_since(begun).as_secs_f64() * 1000.0 - taken as f64;
+        self.ways.push_back((now, way));
+        while self.ways.front().map_or(false, |w| w.0 + Self::REMEMBER < now) {
+            self.ways.pop_front();
+        }
+        let quickest = self.ways.iter().fold(f64::MAX, |q, w| q.min(w.1));
+        if !(1..Self::REST).contains(&since) {
+            self.delay = 0.0;
+            return None;
+        }
+        self.late.push_back(way - quickest);
+        if self.late.len() > 100 {
+            self.late.pop_front();
+        }
+        if self.late.len() >= 8 {
+            let mut sorted: Vec<f64> = self.late.iter().cloned().collect();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            self.right = sorted[sorted.len() * 9 / 10].min(Self::MOST);
+        }
+        self.delay = if self.delay < self.right {
+            (self.delay + Self::GROWS).min(self.right)
+        } else {
+            (self.delay - 0.2).max(self.right)
+        };
+        // With others waiting the pictures are late already.
+        let pause = quickest + self.delay - way;
+        (waiting <= 1 && pause > 0.5).then(|| Duration::from_secs_f64(pause / 1000.0))
+    }
+}
+
+/// When a picture was taken, in ms by a clock of the other computer.
+pub fn taken(picture: &VideoFrame) -> Option<i64> {
+    use video_frame::Union::*;
+    let frames = match picture.union.as_ref()? {
+        Vp8s(f) | Vp9s(f) | Av1s(f) | H264s(f) | H265s(f) => f,
+        _ => return None,
+    };
+    frames.frames.last().map(|f| f.pts)
 }
 ''',
     "res/zy_encoder.py": r'''#!/usr/bin/env python3
