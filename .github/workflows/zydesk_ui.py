@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 改动脚本（版本 14）。
+"""ZyDesk 改动脚本（版本 15）。
 
 编译时由 my-windows-build.yml 调用，直接修改官方源码：
   1. 主色从蓝色改成青绿色
@@ -125,6 +125,23 @@
      - 直连时 UDP 和 TCP 都通的，优先用 UDP（以前只有远线路才这样）；同一个局域网仍用 TCP
      - 控制端按画面抓到的时间间隔来显示：大的画面到得晚、小的到得早，以前一到就显示，
        看着时停时跳。停顿之后的第一张总是立刻显示；连续滑动时最多多等 25 毫秒，平均约 5 毫秒
+ 32. （版本 15）延迟不再偶尔跳到几百、上千毫秒：
+     - 原因是数据在路上排队：整个画面突然变化时，那一张特别大（实测可以有 600 kB）；码率
+       调得比线路能传的还高时，每一张都多出来一点。排在后面的画面和鼠标都要等它们
+     - 被控端随画面不断提问，控制端马上回答（旧版本的控制端也会）。回答比平时晚 80 毫秒
+       以上，就先不取下一帧。从回答的间隔还能算出线路实际能传多少，压缩时不超过它，线路
+       空出来了再慢慢加上去。所以码率可以一直开高，线路窄的时候会自动降下来。只用于往返
+       60 毫秒以内的线路：再远，回答来得太晚，用不上
+     - 一张画面最多占用线路十分之一秒左右（至少 80 kB，比滑动时需要的多）。先到的那张会
+       略糊一点，随后马上补清楚。Intel、NVIDIA、AMD 显卡在 res/zy_encoder.py 里改，处理器
+       压缩的 VP9 在 vpxcodec.rs 里改。往返 5 毫秒以内（同一个局域网）不限制
+     - 没有可用显卡、只能用处理器压缩（VP9）的电脑：改用适合屏幕内容的方式，帧数和清晰度
+       都明显提高
+     - 同一个国家里经过服务器中转时也优先用 UDP（以前只有远线路才用），丢包或短暂中断之后
+       恢复得比 TCP 快；中断之后最多隔 0.1 秒就再试一次
+     - 远程期间，让 Windows 的 Wi-Fi 不去搜索别的网络：搜索的时候收发会停 100 毫秒以上。
+       断开以后恢复原样
+     - 日志里 smooth: 开头的那一行，后面多了每张画面有多大（kB）、线路能传多少
 
 每一处都是“找到原文 -> 换成新文”。原文找不到、或者次数不对时，脚本会报错停下，
 不会编出改了一半的东西。它只改这次编译用的临时副本，不改仓库里的源码。
@@ -146,7 +163,7 @@ import os
 import re
 import sys
 
-UI_VERSION = "14"
+UI_VERSION = "15"
 
 ROOT = os.environ.get("ZY_ROOT", ".")
 
@@ -190,6 +207,9 @@ RS_LOOP = "src/client/io_loop.rs"
 RS_SESSION = "src/ui_session_interface.rs"
 SC_DXGI = "libs/scrap/src/dxgi/mod.rs"
 SC_CODEC = "libs/scrap/src/common/codec.rs"
+SC_VPX = "libs/scrap/src/common/vpxcodec.rs"
+RS_REFRESH = "src/server/video_service/static_refresh.rs"
+RS_CONN = "src/server/connection.rs"
 CONSTS = "flutter/lib/consts.dart"
 BUILD_PY = "build.py"
 # 官方的子仓库。只检查界面代码的那个任务不下载它，那时这一处跳过（见 main）
@@ -5697,7 +5717,7 @@ patch(RS_CLIENT, "连接：第一次连接时，直连不再试满 18 秒（二�
                 connect_timeout = connect_timeout.min(6_000);
 """)
 
-patch(BUILD_PY, "编译前，先让 Intel 显卡的编码器快起来", r"""    if not skip_cargo:
+patch(BUILD_PY, "编译前，先改好显卡编码器的库", r"""    if not skip_cargo:
         system2(f'cargo build --locked --features {features} --lib --release')
         if not os.path.exists("target/release/librustdesk.dll"):
 """, r"""    if not skip_cargo:
@@ -5708,10 +5728,317 @@ patch(BUILD_PY, "编译前，先让 Intel 显卡的编码器快起来", r"""    
 """)
 
 
-# ---------------------------------------------------------------- 9k. 直连时画面更顺（版本 14）
+# ---------------------------------------------------------------- 9k. 直连更顺，延迟不突然变高（版本 14、15）
 #
-# 传输的部分在 src/zy_link.rs 和 src/zy_relay.rs 里，按时间间隔显示的部分是 src/zy_smooth.rs 里的
-# Play；这里是把它接到原来的代码上。
+# 传输的部分在 src/zy_link.rs 和 src/zy_relay.rs 里；线路能传多少、一张画面可以多大、什么时候
+# 显示，在 src/zy_smooth.rs 的 Flow、Line 和 Play 里；显卡编码器的那一半在 res/zy_encoder.py 里。
+# 这里是把它们接到原来的代码上，再加上处理器压缩的 VP9。
+
+patch(RS_QOS, "延迟不突然变高：每个控制端的线路能传多少（一）", r"""    record: bool,
+    joined_at: Option<Instant>, // set by on_connection_open; the start-up guard's clock
+}
+""", r"""    record: bool,
+    joined_at: Option<Instant>, // set by on_connection_open; the start-up guard's clock
+    line: Option<(f32, f32)>, // ZyDesk: see zy_line
+}
+""")
+
+patch(RS_QOS, "延迟不突然变高：每个控制端的线路能传多少（二）", r"""    pub fn record(&self) -> bool {
+        self.users.iter().any(|u| u.1.record)
+    }
+""", r"""    pub fn record(&self) -> bool {
+        self.users.iter().any(|u| u.1.record)
+    }
+
+    // ZyDesk: what the connection of this viewer has found out about its line: how many bytes a
+    // millisecond it carries, and how many ms something had to wait. See `Flow` in zy_smooth.rs.
+    pub fn zy_line(&mut self, id: i32, line: Option<(f32, f32)>) {
+        if let Some(user) = self.users.get_mut(&id) {
+            user.line = line;
+        }
+    }
+
+    // ZyDesk: the farthest viewer, and the narrowest line. How far is not known before that of
+    // everyone is.
+    pub fn zy_viewers(&self) -> crate::zy_smooth::Way {
+        let far = self.users.values().map(|u| u.delay.rtt_calculator.get_rtt());
+        let lines = || self.users.values().filter_map(|u| u.line);
+        // Several screens at once share it.
+        let screens = self.displays.len().max(1) as f32;
+        crate::zy_smooth::Way {
+            far: far.reduce(|a, b| Some(a?.max(b?))).flatten(),
+            carries: lines().map(|l| l.0 / screens).reduce(f32::min),
+            late: lines().fold(0.0, |most, l| l.1.max(most)),
+        }
+    }
+""")
+
+patch(SC_CODEC, "整屏变化：告诉编码器一张画面最多可以有多大", r"""static H265_SLOW: AtomicBool = AtomicBool::new(false);
+""", r"""static H265_SLOW: AtomicBool = AtomicBool::new(false);
+// ZyDesk: whether the size of one picture is limited, see `Line` in src/zy_smooth.rs.
+static LIMITED: AtomicBool = AtomicBool::new(true);
+
+#[cfg(feature = "hwcodec")]
+extern "C" {
+    // In the encoder library, put there by res/zy_encoder.py.
+    fn zy_one_picture(ms: std::os::raw::c_int, least: std::os::raw::c_int);
+}
+
+pub fn one_picture_limited() -> bool {
+    LIMITED.load(Ordering::Relaxed)
+}
+
+/// How many bytes the encoder may spend on one picture, but as many ms of its data rate if that is
+/// more when it is opened; 0 for no limit. Takes effect with the next encoder, or when the quality of
+/// a running one is set.
+pub fn limit_one_picture(ms: u32, least: u32) {
+    LIMITED.store(ms > 0, Ordering::Relaxed);
+    #[cfg(feature = "hwcodec")]
+    unsafe {
+        zy_one_picture(ms as _, least as _)
+    };
+    #[cfg(not(feature = "hwcodec"))]
+    let _ = least;
+}
+""")
+
+patch(SC_VPX, "整屏变化：处理器压缩（VP9）不再预看后面的画面，这样它自己就能发现整屏变化", r"""                c.g_error_resilient = VPX_ERROR_RESILIENT_DEFAULT;
+""", r"""                c.g_error_resilient = VPX_ERROR_RESILIENT_DEFAULT;
+                // ZyDesk: by default it expects to see 25 pictures ahead. As it is made to put each one
+                // out at once nothing is gained by that, but it no longer notices when the whole screen
+                // changes, and spends as much on that picture as half a second of the line.
+                c.g_lag_in_frames = 0;
+""")
+
+patch(SC_VPX, "整屏变化：告诉它这是屏幕，不是电影", r"""                    call_vpx!(vpx_codec_control_(
+                        &mut ctx,
+                        VP9E_SET_TILE_COLUMNS as _,
+                        4 as c_int
+                    ));
+""", r"""                    call_vpx!(vpx_codec_control_(
+                        &mut ctx,
+                        VP9E_SET_TILE_COLUMNS as _,
+                        4 as c_int
+                    ));
+                    // ZyDesk: windows and text, not a film: above all it finds what was only scrolled.
+                    call_vpx!(vpx_codec_control_(
+                        &mut ctx,
+                        VP9E_SET_TUNE_CONTENT as _,
+                        vp9e_tune_content::VP9E_CONTENT_SCREEN as c_int
+                    ));
+                    // ZyDesk: close by, a big change may take as much data as it likes.
+                    call_vpx!(vpx_codec_control_(
+                        &mut ctx,
+                        VP9E_SET_DISABLE_OVERSHOOT_MAXQ_CBR as _,
+                        !crate::codec::one_picture_limited() as c_int
+                    ));
+""")
+
+patch(SC_VPX, "整屏变化：控制端远近变了，正在用的编码器也跟着变", r"""        c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio);
+        call_vpx!(vpx_codec_enc_config_set(&mut self.ctx, &c));
+        Ok(())
+""", r"""        c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio);
+        call_vpx!(vpx_codec_enc_config_set(&mut self.ctx, &c));
+        if self.id == VpxVideoCodecId::VP9 {
+            call_vpx!(vpx_codec_control_(
+                &mut self.ctx,
+                VP9E_SET_DISABLE_OVERSHOOT_MAXQ_CBR as _,
+                !crate::codec::one_picture_limited() as c_int
+            ));
+        }
+        Ok(())
+""")
+
+patch(RS_REFRESH, "画面变清楚：可以更快（一）", r"""    repeat_failures: usize,
+    source_ready: bool,
+    #[cfg(all(windows, feature = "vram"))]
+    has_texture: bool,
+}
+""", r"""    repeat_failures: usize,
+    source_ready: bool,
+    // ZyDesk: how soon the next repeat may follow while a picture that had to be rough is made sharp.
+    hurry: Option<Duration>,
+    #[cfg(all(windows, feature = "vram"))]
+    has_texture: bool,
+}
+""")
+
+patch(RS_REFRESH, "画面变清楚：可以更快（二）", r"""            source_ready: false,
+            #[cfg(all(windows, feature = "vram"))]
+            has_texture: false,
+        }
+    }
+""", r"""            source_ready: false,
+            hurry: None,
+            #[cfg(all(windows, feature = "vram"))]
+            has_texture: false,
+        }
+    }
+
+    pub(super) fn hurry(&mut self, every: Option<Duration>) {
+        self.hurry = every;
+    }
+""")
+
+patch(RS_REFRESH, "画面变清楚：可以更快（三）", r"""                    INITIAL_REPEAT_INTERVAL.max(spf)
+                } else {
+                    spf
+                };
+                elapsed < interval
+""", r"""                    INITIAL_REPEAT_INTERVAL.max(spf)
+                } else {
+                    spf
+                };
+                elapsed < self.hurry.unwrap_or(interval)
+""")
+
+patch(RS_REFRESH, "画面变清楚：可以更快（四）", r"""            self.repeat_output_counter += 1;
+            self.repeat_failures = 0;
+            vf.display = self.display_idx as _;
+""", r"""            // ZyDesk: the quick ones make up for what the picture lacked, the usual number follows.
+            if self.hurry.is_none() {
+                self.repeat_output_counter += 1;
+            }
+            self.repeat_failures = 0;
+            vf.display = self.display_idx as _;
+            crate::zy_smooth::note(&vf);
+""")
+
+patch(RS_VIDEO, "线路能传多少，就只压缩多少（一）", r"""    let mut quality = video_qos.ratio();
+    let record_incoming = config::option2bool(
+""", r"""    let mut quality = video_qos.ratio();
+    let mut line = crate::zy_smooth::Line::new(video_qos.zy_viewers());
+    let (ms, least) = line.one_picture();
+    scrap::codec::limit_one_picture(ms, least);
+    let record_incoming = config::option2bool(
+""")
+
+patch(RS_VIDEO, "线路能传多少，就只压缩多少（二）", r"""    let mut part = 1.0;
+""", r"""    let mut part = (1.0, 1.0);
+    line.full(encoder.bitrate() as _);
+""")
+
+patch(RS_VIDEO, "线路能传多少，就只压缩多少（三）", r"""            new_part,
+            &mut part,
+        )?;
+""", r"""            new_part,
+            &mut part,
+            &mut line,
+        )?;
+""")
+
+patch(RS_VIDEO, "整屏变化：记下每张画面有多大", r"""                    let encoded = Instant::now();
+                    share.picture(encoded);
+                    meter.picture(now, captured, encoded);
+""", r"""                    let encoded = Instant::now();
+                    let bytes = crate::zy_smooth::noted();
+                    line.picture(bytes, encoded);
+                    share.picture(encoded);
+                    meter.picture(now, captured, encoded);
+                    meter.size(bytes);
+""")
+
+patch(RS_VIDEO, "整屏变化：先到一张略糊的，线路有空就马上变清楚", r"""                share.still(Instant::now());
+                static_refresh.try_encode(
+                    &yuv,
+                    spf,
+                    quality,
+                    now,
+                    ms,
+                    &mut encoder,
+                    &mut frame_controller,
+                )?;
+            }
+""", r"""                share.still(Instant::now());
+                static_refresh.hurry(line.sharpening().then(|| spf.mul_f32(0.9)));
+                if line.idle(Instant::now()) {
+                    static_refresh.try_encode(
+                        &yuv,
+                        spf,
+                        quality,
+                        now,
+                        ms,
+                        &mut encoder,
+                        &mut frame_controller,
+                    )?;
+                }
+                let bytes = crate::zy_smooth::noted();
+                if bytes > 0 {
+                    line.again(bytes, Instant::now());
+                    meter.size(bytes);
+                }
+            }
+""")
+
+patch(RS_VIDEO, "整屏变化：线路还没传完，就先不取下一帧", r"""        pace.wait(now, spf);
+    }
+""", r"""        pace.wait(now, spf);
+        line.wait();
+    }
+""")
+
+patch(RS_VIDEO, "整屏变化：记下画面有多大", r"""            vf.display = display as _;
+            let mut msg = Message::new();
+            msg.set_video_frame(vf);
+            recorder
+""", r"""            vf.display = display as _;
+            crate::zy_smooth::note(&vf);
+            let mut msg = Message::new();
+            msg.set_video_frame(vf);
+            recorder
+""")
+
+patch(RS_VIDEO, "线路能传多少，就只压缩多少（四）", r"""    new_part: f32,
+    part: &mut f32,
+) -> ResultType<()> {
+    let mut video_qos = VIDEO_QOS.lock().unwrap();
+    *spf = video_qos.spf();
+    if *ratio != video_qos.ratio() || *part != new_part {
+        *ratio = video_qos.ratio();
+        *part = new_part;
+        if encoder.support_changing_quality() {
+            // ZyDesk: `part` is what one picture may have of the usual amount of data. The rate
+            // that goes on the line, and is reckoned with, stays the same.
+            allow_err!(encoder.set_quality(*ratio * *part));
+            video_qos.store_bitrate((encoder.bitrate() as f32 / *part) as _);
+        } else {
+""", r"""    new_part: f32,
+    part: &mut (f32, f32),
+    line: &mut crate::zy_smooth::Line,
+) -> ResultType<()> {
+    let mut video_qos = VIDEO_QOS.lock().unwrap();
+    *spf = video_qos.spf();
+    let limits_changed = line.is(video_qos.zy_viewers(), video_qos.bitrate());
+    let new_part = (new_part, line.part());
+    if limits_changed {
+        let (ms, least) = line.one_picture();
+        log::info!("smooth: one picture may have {} kB", if ms > 0 { least / 1000 } else { 0 });
+        scrap::codec::limit_one_picture(ms, least);
+    }
+    let changing = encoder.support_changing_quality();
+    if *ratio != video_qos.ratio() || changing && (*part != new_part || limits_changed) {
+        *ratio = video_qos.ratio();
+        *part = new_part;
+        if changing {
+            // ZyDesk: the first part is what one picture may have of the usual amount of data. The
+            // rate that goes on the line, and is reckoned with, stays the same. The second is what
+            // the line leaves of that rate.
+            allow_err!(encoder.set_quality(*ratio * part.0 * part.1));
+            let usual = encoder.bitrate() as f32 / part.0 / part.1;
+            line.full(usual);
+            video_qos.store_bitrate((usual * part.1) as _);
+        } else {
+""")
+
+patch(RS_VIDEO, "线路能传多少，就只压缩多少（五）", r"""                "{codec_format:?} {capture_width}x{capture_height}, {}, share {part:.2}",
+                zy_way(&c, &encoder_cfg)
+            )
+""", r"""                "{codec_format:?} {capture_width}x{capture_height}, {}, share {:.2}, {}",
+                zy_way(&c, &encoder_cfg),
+                part.0,
+                line.describe()
+            )
+""")
 
 patch(RS_VIDEO, "画面节奏：每张画面带上真正抓到它的时间（一）", r"""        let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
         let res = match c.frame(spf) {
@@ -5731,10 +6058,10 @@ patch(RS_VIDEO, "画面节奏：每张画面带上真正抓到它的时间（一
 """)
 
 patch(RS_VIDEO, "画面节奏：每张画面带上真正抓到它的时间（二）", r"""    let mut quality = video_qos.ratio();
-    let record_incoming = config::option2bool(
+    let mut line = crate::zy_smooth::Line::new(video_qos.zy_viewers());
 """, r"""    let mut quality = video_qos.ratio();
     let mut last_ms = -1i64;
-    let record_incoming = config::option2bool(
+    let mut line = crate::zy_smooth::Line::new(video_qos.zy_viewers());
 """)
 
 patch(RS_CLIENT, "画面节奏：控制端也要能准确地等几毫秒", r"""        #[cfg(windows)]
@@ -5773,6 +6100,148 @@ patch(RS_CLIENT, "画面节奏：按抓到画面的时间间隔来显示（二�
                                         format_changed,
                                         decoded + start.elapsed(),
                                         &mut count,
+""")
+
+patch(RS_CONN, "延迟不突然变高：每个控制端各记各的（一）", r"""    last_test_delay: Option<Instant>,
+    network_delay: u32,
+""", r"""    last_test_delay: Option<Instant>,
+    network_delay: u32,
+    // ZyDesk: see zy_smooth.rs.
+    zy_flow: crate::zy_smooth::Flow,
+""")
+
+patch(RS_CONN, "延迟不突然变高：每个控制端各记各的（二）", r"""            last_test_delay: None,
+            network_delay: 0,
+""", r"""            last_test_delay: None,
+            network_delay: 0,
+            zy_flow: Default::default(),
+""")
+
+patch(RS_CONN, "延迟不突然变高：前面的还没到，就先不取下一张", r"""                    if !conn.video_ack_required {
+                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                            video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                        }
+                    }
+                    if let Err(err) = conn.stream.send(&value as &Message).await {
+                        conn.on_close(&err.to_string(), true).await;
+                        break;
+                    }
+                },
+""", r"""                    let size = value.compute_size() as usize;
+                    let question = conn.zy_flow.before(size);
+                    conn.zy_ask(question).await;
+                    if !conn.video_ack_required {
+                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                            // ZyDesk: once this is said, the next picture is taken.
+                            if conn.zy_flow.full() {
+                                conn.zy_flow.hold(vf.display as usize);
+                            } else {
+                                video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                            }
+                        }
+                    }
+                    if let Err(err) = conn.stream.send(&value as &Message).await {
+                        conn.on_close(&err.to_string(), true).await;
+                        break;
+                    }
+                    let question = conn.zy_flow.after(size);
+                    conn.zy_ask(question).await;
+                },
+""")
+
+patch(RS_CONN, "延迟不突然变高：别的数据也占用线路（一）", r"""                    let msg: &Message = &msg;
+                    if let Err(err) = conn.stream.send(msg).await {
+""", r"""                    let msg: &Message = &msg;
+                    conn.zy_flow.passed(msg.compute_size() as _);
+                    if let Err(err) = conn.stream.send(msg).await {
+""")
+
+patch(RS_CONN, "延迟不突然变高：别的数据也占用线路（三）", r"""                        ipc::Data::RawMessage(bytes) => {
+                            allow_err!(conn.stream.send_raw(bytes).await);
+""", r"""                        ipc::Data::RawMessage(bytes) => {
+                            conn.zy_flow.passed(bytes.len());
+                            allow_err!(conn.stream.send_raw(bytes).await);
+""")
+
+patch(RS_CONN, "延迟不突然变高：别的数据也占用线路（四）", r"""                                    allow_err!(conn.stream.send(&clip_2_msg(clip)).await);
+""", r"""                                    let msg = clip_2_msg(clip);
+                                    conn.zy_flow.passed(msg.compute_size() as _);
+                                    allow_err!(conn.stream.send(&msg).await);
+""")
+
+patch(RS_CONN, "延迟不突然变高：别的数据也占用线路（二）", r"""    #[inline]
+    async fn send(&mut self, msg: Message) {
+        allow_err!(self.stream.send(&msg).await);
+    }
+""", r"""    #[inline]
+    async fn send(&mut self, msg: Message) {
+        self.zy_flow.passed(msg.compute_size() as _);
+        allow_err!(self.stream.send(&msg).await);
+    }
+
+    // ZyDesk: a question for zy_smooth.rs. The viewer sends it back at once; an older version of it
+    // shows the other two numbers, so they have to be right.
+    async fn zy_ask(&mut self, question: Option<i64>) {
+        if let Some(time) = question {
+            let mut msg_out = Message::new();
+            msg_out.set_test_delay(TestDelay {
+                time,
+                last_delay: self.network_delay,
+                target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(),
+                ..Default::default()
+            });
+            self.send(msg_out).await;
+        }
+    }
+
+    // ZyDesk: the next picture of these displays can be taken.
+    fn zy_go_on(&self, displays: Vec<usize>) {
+        for display in displays {
+            video_service::notify_video_frame_fetched(display, self.inner.id(), None);
+        }
+    }
+""")
+
+patch(RS_CONN, "延迟不突然变高：等不到回音也不会一直停着", r"""                _ = test_delay_timer.tick() => {
+""", r"""                _ = test_delay_timer.tick() => {
+                    if let Some(displays) = conn.zy_flow.overdue() {
+                        conn.zy_go_on(displays);
+                    }
+""")
+
+patch(RS_CONN, "延迟不突然变高：控制端收到了，接着取下一张", r"""        } else if let Some(message::Union::TestDelay(t)) = msg.union {
+            if t.from_client {
+""", r"""        } else if let Some(message::Union::TestDelay(t)) = msg.union {
+            if t.time < 0 && !t.from_client {
+                // ZyDesk: the answer to one of its own questions.
+                let displays = self.zy_flow.answered(t.time);
+                self.zy_go_on(displays);
+                video_service::VIDEO_QOS
+                    .lock()
+                    .unwrap()
+                    .zy_line(self.inner.id(), self.zy_flow.found());
+            } else if t.from_client {
+""")
+
+patch(RS_SESSION, "延迟不突然变高：软件自己的提问不用刷新画质信息", r"""        if !t.from_client {
+            self.update_quality_status(QualityStatus {
+                delay: Some(t.last_delay as _),
+                target_bitrate: Some(t.target_bitrate as _),
+                ..Default::default()
+            });
+            handle_test_delay(t, peer).await;
+        }
+""", r"""        if !t.from_client {
+            // ZyDesk: those below zero come many times a second, see `Flow` in zy_smooth.rs.
+            if t.time >= 0 {
+                self.update_quality_status(QualityStatus {
+                    delay: Some(t.last_delay as _),
+                    target_bitrate: Some(t.target_bitrate as _),
+                    ..Default::default()
+                });
+            }
+            handle_test_delay(t, peer).await;
+        }
 """)
 
 
@@ -6209,6 +6678,8 @@ const ASK_TIMES: u8 = 3;
 const ASK_FOR: usize = 64;
 /// Repair packets come along as if at least this share were lost.
 const LEAST_LOSS: f64 = 0.005;
+/// While nothing gets through, a short line is tried again at least this often.
+const TRY_AGAIN: Duration = Duration::from_millis(100);
 /// A line that is not full is empty again between two pictures: some round trips within this time
 /// are as quick as ever, give or take `NOISE`.
 const LATELY: Duration = Duration::from_millis(150);
@@ -6582,8 +7053,10 @@ impl Control {
             Some(srtt) => srtt + (self.rttvar * 4).max(Duration::from_millis(20)) + REORDER,
             None => Duration::from_millis(600),
         };
-        // Twice in quick succession, then less and less often.
-        Some(self.last_sent_at + wait * (1 << self.tail_probes.saturating_sub(1).min(4)))
+        // Twice in quick succession, then less and less often. A radio link that was interrupted for
+        // half a second must not stay silent for the same time again afterwards.
+        let next = wait * (1 << self.tail_probes.saturating_sub(1).min(4));
+        Some(self.last_sent_at + if self.short() { next.min(wait.max(TRY_AGAIN)) } else { next })
     }
 
     /// What to do now, or when to ask again.
@@ -7811,9 +8284,9 @@ impl Drop for LinkStream {
     }
 }
 ''',
-    "src/zy_relay.rs": r'''//! ZyDesk: the way to the relay. TCP as always when the line is short. On a long line UDP is tried
-//! as well and preferred, because zy_link.rs copes with lost packets far better than TCP does; a
-//! relay or a network that knows no UDP leaves it at TCP.
+    "src/zy_relay.rs": r'''//! ZyDesk: the way to the relay. TCP and UDP are both tried and UDP is preferred, because zy_link.rs
+//! copes with lost packets and short interruptions far better than TCP does, and nothing piles up
+//! on the way; a relay or a network that knows no UDP leaves it at TCP.
 
 use crate::zy_link::{self, Net};
 use hbb_common::{
@@ -7826,14 +8299,13 @@ use hbb_common::{
     tokio::{
         self,
         net::UdpSocket,
-        time::{sleep, sleep_until, timeout, Duration, Instant},
+        time::{sleep, sleep_until, Duration, Instant},
     },
     udp::FramedSocket,
     ResultType, Stream,
 };
 use std::sync::Arc;
-/// TCP that connects faster than this has a short line, where it recovers quickly by itself: soon
-/// enough for the way to the relay.
+/// TCP that connects faster than this has a short line.
 const LONG_LINE: Duration = Duration::from_millis(80);
 /// And this fast it is only between two computers of the same network, which loses next to nothing.
 const SAME_NETWORK: Duration = Duration::from_millis(5);
@@ -7870,9 +8342,6 @@ pub async fn connect(relay_server: String, ipv4: bool) -> ResultType<(Stream, &'
         return Ok((tcp.await?, "Relay"));
     }
     let started = Instant::now();
-    if let Ok(connected) = timeout(LONG_LINE, &mut tcp).await {
-        return Ok((connected?, "Relay"));
-    }
     let mut udp = Box::pin(connect_udp(&relay_server));
     let mut udp_failed = false;
     let mut over_tcp = None;
@@ -7899,7 +8368,8 @@ pub async fn connect(relay_server: String, ipv4: bool) -> ResultType<(Stream, &'
                     return Ok((connected?, "Relay"));
                 }
                 if connected.is_ok() {
-                    until = Instant::now() + GIVE_WAY;
+                    let short = started.elapsed() < LONG_LINE;
+                    until = Instant::now() + if short { GIVE_WAY_SHORT } else { GIVE_WAY };
                 }
                 over_tcp = Some(connected);
             }
@@ -7952,9 +8422,12 @@ async fn connect_udp(relay_server: &str) -> ResultType<Stream> {
 //! 30 pictures a second instead of 60, whatever was asked for. This file holds what keeps the
 //! controlled computer within that time:
 //!
-//! - `Session`: waits of a few milliseconds really take a few milliseconds;
+//! - `Session`: waits of a few milliseconds really take a few milliseconds, and Wi-Fi makes no
+//!   breaks to look for other networks;
 //! - `Pace`: the next picture is taken by appointment, so that small delays do not add up;
 //! - `Share`: twice the pictures do not mean twice the data;
+//! - `Flow`: what is on its way to a viewer stays short, and shows what the line carries;
+//! - `Line`: neither a single picture nor a movement gets more data than that;
 //! - `Meter`: how long each step takes, for the log and for the next point;
 //! - `judge`: whether H264 is to be used because H265 is too slow on this computer.
 //!
@@ -7966,9 +8439,10 @@ async fn connect_udp(relay_server: &str) -> ResultType<Stream> {
 //! - `Play`: the pictures of a movement are shown at the pace at which they were taken.
 
 use base::message_proto::{video_frame, VideoFrame};
-use hbb_common::log;
+use hbb_common::{log, protobuf::Message as _};
 use scrap::CodecFormat;
 use std::{
+    cell::Cell,
     collections::VecDeque,
     marker::PhantomData,
     sync::Mutex,
@@ -7981,6 +8455,9 @@ use std::{
 /// graphics chip, or until the next packet is due, then costs almost a whole picture. Since Windows
 /// 10 version 2004 each program has to ask for itself, and since Windows 11 a program without a
 /// visible window also has to say that it means it.
+///
+/// Wi-Fi is told as well that nothing may be interrupted: Windows otherwise looks for other networks
+/// now and then, and for some hundred milliseconds nothing gets through.
 pub struct Session(());
 
 static SESSIONS: Mutex<usize> = Mutex::new(0);
@@ -7991,6 +8468,7 @@ impl Session {
         *n += 1;
         if *n == 1 {
             os::short_waits(true);
+            os::steady_radio();
         }
         Self(())
     }
@@ -8002,6 +8480,7 @@ impl Drop for Session {
         *n = n.saturating_sub(1);
         if *n == 0 {
             os::short_waits(false);
+            os::steady_radio();
         }
     }
 }
@@ -8025,7 +8504,8 @@ impl Drop for Ahead {
 
 #[cfg(windows)]
 mod os {
-    use std::{ffi::c_void, mem, ptr};
+    use hbb_common::log;
+    use std::{ffi::c_void, mem, ptr, sync::Mutex};
     use winapi::um::{
         libloaderapi::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
         processthreadsapi::{GetCurrentProcess, GetCurrentThread, SetThreadPriority},
@@ -8092,6 +8572,105 @@ mod os {
         }
     }
 
+    // The parts of wlanapi.h that are needed here.
+    const CONNECTED: u32 = 1; // wlan_interface_state_connected
+    const MEDIA_STREAMING_MODE: u32 = 3; // wlan_intf_opcode_media_streaming_mode
+
+    #[repr(C)]
+    struct Radio {
+        id: [u32; 4],
+        name: [u16; 256],
+        state: u32,
+    }
+
+    #[repr(C)]
+    struct Radios {
+        count: u32,
+        index: u32,
+        first: [Radio; 1],
+    }
+
+    /// Has Wi-Fi stay on its channel as long as there is a session. A Windows service has to answer
+    /// for that, so nobody waits for it. The mode ends with the handle, by itself if need be.
+    pub fn steady_radio() {
+        std::thread::spawn(|| {
+            static HANDLE: Mutex<usize> = Mutex::new(0);
+            let mut handle = HANDLE.lock().unwrap();
+            let wanted = *super::SESSIONS.lock().unwrap() > 0;
+            if wanted && *handle == 0 {
+                *handle = unsafe { radio::open() }.unwrap_or(0);
+            } else if !wanted && *handle != 0 {
+                unsafe { radio::close(*handle) };
+                *handle = 0;
+            }
+        });
+    }
+
+    mod radio {
+        use super::*;
+
+        type Open = unsafe extern "system" fn(u32, *mut c_void, *mut u32, *mut usize) -> u32;
+        type Close = unsafe extern "system" fn(usize, *mut c_void) -> u32;
+        type List = unsafe extern "system" fn(usize, *mut c_void, *mut *mut Radios) -> u32;
+        type Set = unsafe extern "system" fn(
+            usize,
+            *const [u32; 4],
+            u32,
+            u32,
+            *const c_void,
+            *mut c_void,
+        ) -> u32;
+        type Free = unsafe extern "system" fn(*mut c_void);
+
+        const LIBRARY: &str = "wlanapi.dll"; // not there on every Windows Server
+
+        pub unsafe fn open() -> Option<usize> {
+            let open: Open = mem::transmute(find(LIBRARY, b"WlanOpenHandle\0")?);
+            let list: List = mem::transmute(find(LIBRARY, b"WlanEnumInterfaces\0")?);
+            let set: Set = mem::transmute(find(LIBRARY, b"WlanSetInterface\0")?);
+            let free: Free = mem::transmute(find(LIBRARY, b"WlanFreeMemory\0")?);
+            let (mut version, mut handle) = (0, 0);
+            if open(2, ptr::null_mut(), &mut version, &mut handle) != 0 {
+                return None;
+            }
+            let mut radios: *mut Radios = ptr::null_mut();
+            let mut steady = 0;
+            if list(handle, ptr::null_mut(), &mut radios) == 0 && !radios.is_null() {
+                let first = ptr::addr_of!((*radios).first) as *const Radio;
+                for i in 0..(*radios).count as usize {
+                    let radio = first.add(i);
+                    let on: i32 = 1;
+                    if (*radio).state == CONNECTED
+                        && set(
+                            handle,
+                            ptr::addr_of!((*radio).id),
+                            MEDIA_STREAMING_MODE,
+                            mem::size_of::<i32>() as _,
+                            &on as *const _ as _,
+                            ptr::null_mut(),
+                        ) == 0
+                    {
+                        steady += 1;
+                    }
+                }
+                free(radios as _);
+            }
+            if steady == 0 {
+                close(handle);
+                return None;
+            }
+            log::info!("smooth: Wi-Fi makes no breaks during the session");
+            Some(handle)
+        }
+
+        pub unsafe fn close(handle: usize) {
+            if let Some(f) = find(LIBRARY, b"WlanCloseHandle\0") {
+                let f: Close = mem::transmute(f);
+                f(handle, ptr::null_mut());
+            }
+        }
+    }
+
     pub fn ahead(on: bool) {
         let priority = if on {
             THREAD_PRIORITY_ABOVE_NORMAL
@@ -8105,6 +8684,7 @@ mod os {
 #[cfg(not(windows))]
 mod os {
     pub fn short_waits(_on: bool) {}
+    pub fn steady_radio() {}
     pub fn ahead(_on: bool) {}
 }
 
@@ -8225,6 +8805,272 @@ impl Share {
     }
 }
 
+/// What is known of the way to the viewers.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Way {
+    /// The longest round trip, in ms.
+    pub far: Option<u32>,
+    /// What the narrowest line carries, in bytes a millisecond, and how many ms something had to
+    /// wait there lately; found out by `Flow`.
+    pub carries: Option<f32>,
+    pub late: f32,
+}
+
+/// How much data the line gets.
+///
+/// Every byte of a picture has to arrive before anything of it is seen, and what comes after it has
+/// to wait: the next pictures, the answer to a click. Left alone, encoders spend up to two seconds'
+/// worth of data on the one picture in which the whole screen changes. That is half a megabyte,
+/// where a page that scrolls needs ten or twenty kilobytes for each picture, and a line with 3 Mbit/s
+/// is busy with it for more than a second. And at a high quality a movement as a whole needs more
+/// than such a line carries, however small the single picture is. So
+///
+/// - one picture may keep the line busy for about a tenth of a second (res/zy_encoder.py for graphics
+///   chips, vpxcodec.rs for the processor), and what it lacks in sharpness follows at once;
+/// - during a movement the encoder makes a little less than the line carries, whatever quality is
+///   set. The pictures are less sharp then, but there are as many as before, and they are not late;
+/// - over a long way nobody can tell in time what the line does, so after a big picture the next one
+///   is not taken before most of it should be through.
+///
+/// Between computers of the same network everything arrives at once, and none of this is needed.
+pub struct Line {
+    way: Way,
+    /// What the encoder makes if it may do as it likes, in bytes a millisecond.
+    full: f32,
+    least: u32,
+
+    rate: f32, // bytes a millisecond the line is expected to carry
+    owed: f32, // bytes it has not carried yet
+    at: Instant,
+    big: bool,    // whether the last picture is one that keeps it busy for a while
+    sharpen: u32, // times the same picture still goes out quickly, sharper each time
+
+    /// What the encoder really made during this movement, in bytes a millisecond, and since when.
+    made: f32,
+    last: Option<Instant>,
+    moving: Duration,
+    /// Some encoders make more than they are told to, and some lines carry more than they did.
+    trim: f32,
+    trimmed: Instant,
+    part: f32,
+    changed: Instant,
+}
+
+impl Line {
+    const NEAR: u32 = 5; // ms: a round trip this short is one within the same network
+    const PULL: f32 = 1.7; // times the data rate: what a line usually carries
+    const WAITING: f32 = 60.0; // ms of that which may be waiting when the next picture is taken
+    const MOST: f32 = 160.0; // ms: more is never reckoned with, the line may be faster than that
+    const ROUGH: f32 = 60.0; // ms of the data rate: a picture this big had to be cut down
+    const SHARPEN: u32 = 20;
+    const BIG: usize = 40_000; // bytes
+
+    const ONE: u32 = 125; // ms of the data rate one picture may have
+    const LEAST: f32 = 80_000.0; // bytes it may have in any case: more than scrolling ever needs
+    const ROOM: f32 = 0.85; // of what the line carries
+
+    pub fn new(way: Way) -> Self {
+        let now = Instant::now();
+        let mut line = Self {
+            way,
+            full: 0.0,
+            least: 0,
+            rate: 0.0,
+            owed: 0.0,
+            at: now,
+            big: false,
+            sharpen: 0,
+            made: 0.0,
+            last: None,
+            moving: Duration::ZERO,
+            trim: 1.0,
+            trimmed: now,
+            part: 1.0,
+            changed: now,
+        };
+        line.least = line.least();
+        line
+    }
+
+    fn near(&self) -> bool {
+        self.way.far.map_or(false, |far| far <= Self::NEAR)
+    }
+
+    fn least(&self) -> u32 {
+        let line = match self.way.carries {
+            // 90 ms of the line; up to 210 ms where that would be too little for a page that scrolls
+            Some(carries) => (carries * 90.0).max((carries * 210.0).min(Self::LEAST)),
+            None => Self::LEAST,
+        };
+        let usual = self.full * self.part * Self::ONE as f32;
+        line.max(usual).min(1_000_000.0) as _
+    }
+
+    /// For the encoder: how many bytes one picture may have. When it is opened the usual data rate
+    /// is not known here yet, so it also gets the number of ms of that; 0 for no limit at all.
+    pub fn one_picture(&self) -> (u32, u32) {
+        (if self.near() { 0 } else { Self::ONE }, self.least)
+    }
+
+    /// The way and the data rate as they are now. Returns whether `one_picture` has changed.
+    pub fn is(&mut self, way: Way, kbps: u32) -> bool {
+        self.settle(Instant::now());
+        self.rate = way.carries.unwrap_or(kbps as f32 / 8.0 * Self::PULL);
+        let before = self.near();
+        self.way = way;
+        // The measurements vary by a third, and that is no reason to disturb the encoder.
+        let (least, now) = (self.least(), self.least);
+        let other = least > now / 2 * 3 || least < now / 3 * 2;
+        if other {
+            self.least = least;
+        }
+        before != self.near() || other
+    }
+
+    /// What the encoder makes if it may do as it likes.
+    pub fn full(&mut self, kbps: f32) {
+        self.full = kbps / 8.0;
+    }
+
+    /// What part of that it may make now.
+    pub fn part(&mut self) -> f32 {
+        self.part_at(Instant::now())
+    }
+
+    fn part_at(&mut self, now: Instant) -> f32 {
+        let part = match self.way.carries {
+            Some(carries) if self.full > 0.0 && !self.near() => {
+                carries * Self::ROOM / self.full * self.trim
+            }
+            _ => 1.0,
+        }
+        .clamp(0.05, 1.0);
+        // Every change makes the encoder take a breath. Less data is urgent, more is not.
+        let apart = Duration::from_millis(if part < self.part { 200 } else { 1000 });
+        if (part / self.part - 1.0).abs() > 0.08 && now >= self.changed + apart
+            || part == 1.0 && self.part > 0.9 && self.part != 1.0
+        {
+            self.part = part;
+            self.changed = now;
+        }
+        self.part
+    }
+
+    /// For the log.
+    pub fn describe(&self) -> String {
+        format!(
+            "round trip {} ms, line carries {:.0} kbit/s, encoder gets {:.2}",
+            self.way.far.unwrap_or_default(),
+            self.way.carries.unwrap_or_default() * 8.0,
+            self.part,
+        )
+    }
+
+    fn settle(&mut self, now: Instant) {
+        let carried = ms(now.saturating_duration_since(self.at)) * self.rate;
+        self.owed = (self.owed - carried).max(0.0);
+        self.at = now;
+    }
+
+    fn add(&mut self, bytes: usize, now: Instant) {
+        self.settle(now);
+        self.owed = (self.owed + bytes as f32).min(self.rate * Self::MOST);
+    }
+
+    /// A new picture went out.
+    pub fn picture(&mut self, bytes: usize, now: Instant) {
+        self.add(bytes, now);
+        self.big = bytes >= Self::BIG;
+        let rough = bytes as f32 * Self::PULL > self.rate * Self::ROUGH;
+        self.sharpen = if rough && !self.near() && self.rate > 0.0 {
+            Self::SHARPEN
+        } else {
+            0
+        };
+        self.keep_to_it(bytes, now);
+    }
+
+    // Compares what the encoder really makes with what it may make.
+    fn keep_to_it(&mut self, bytes: usize, now: Instant) {
+        let gap = self.last.replace(now).map(|last| now.saturating_duration_since(last));
+        let Some(gap) = gap.filter(|gap| *gap < Duration::from_millis(150)) else {
+            // The first picture of a movement may be a big one, that says nothing about the others.
+            self.moving = Duration::ZERO;
+            self.made = 0.0;
+            self.trim = self.trim.sqrt();
+            return;
+        };
+        let gap_ms = ms(gap).max(0.1);
+        self.moving += gap;
+        // the average at first, later mostly the last 300 ms
+        let weight = gap_ms / ms(self.moving).clamp(0.1, 300.0);
+        self.made += (bytes as f32 / gap_ms - self.made) * weight.min(1.0);
+        let Some(carries) = self.way.carries else {
+            self.trim = 1.0;
+            return;
+        };
+        if self.moving < Duration::from_millis(300)
+            || now < self.trimmed + Duration::from_millis(300)
+        {
+            return;
+        }
+        let late = self.way.late;
+        if late > 35.0 && self.made > carries || late > 60.0 && self.made > carries * 0.8 {
+            self.trim = (self.trim * (carries * Self::ROOM / self.made).clamp(0.7, 0.9)).max(0.3);
+            self.trimmed = now;
+        } else if late < 35.0 && self.part < 1.0 {
+            // Next to nothing has to wait, so there is room for more.
+            self.trim = (self.trim * 1.1).min(2.0);
+            self.trimmed = now;
+        }
+    }
+
+    /// The screen rests, and the same picture went out once more.
+    pub fn again(&mut self, bytes: usize, now: Instant) {
+        self.add(bytes, now);
+        self.sharpen = self.sharpen.saturating_sub(1);
+    }
+
+    /// Whether the last picture is still being made sharp.
+    pub fn sharpening(&self) -> bool {
+        self.sharpen > 0
+    }
+
+    /// Whether there is room for a picture that nobody waits for.
+    pub fn idle(&mut self, now: Instant) -> bool {
+        self.settle(now);
+        self.near() || self.owed <= self.rate * 10.0
+    }
+
+    /// Sleeps until there is room for the next picture, where `Flow` cannot see to that.
+    pub fn wait(&mut self) {
+        if let Some(pause) = self.pause(Instant::now()) {
+            std::thread::sleep(pause);
+        }
+    }
+
+    fn pause(&mut self, now: Instant) -> Option<Duration> {
+        self.settle(now);
+        let short = self.way.far.map_or(false, |far| far <= Flow::SHORT.as_millis() as u32);
+        let over = self.owed - self.rate * Self::WAITING;
+        (self.big && !short && over > 0.0)
+            .then(|| Duration::from_secs_f32(over / self.rate / 1000.0))
+    }
+}
+
+thread_local! {
+    static BYTES: Cell<usize> = Cell::new(0);
+}
+
+/// Notes the size of a picture that goes out; `noted` gives what has come together since the last time.
+pub fn note(picture: &VideoFrame) {
+    BYTES.with(|b| b.set(b.get() + picture.compute_size() as usize));
+}
+
+pub fn noted() -> usize {
+    BYTES.with(|b| b.take())
+}
+
 /// How long the steps of a picture take.
 pub struct Meter {
     since: Instant,
@@ -8237,6 +9083,8 @@ pub struct Meter {
     work: Duration,
     most: Duration,
     hand: Duration,
+    bytes: usize,
+    biggest: usize,
     recent: VecDeque<f32>,
     fresh: usize,
 }
@@ -8254,6 +9102,8 @@ impl Default for Meter {
             work: Duration::ZERO,
             most: Duration::ZERO,
             hand: Duration::ZERO,
+            bytes: 0,
+            biggest: 0,
             recent: VecDeque::new(),
             fresh: 0,
         }
@@ -8282,6 +9132,12 @@ impl Meter {
         }
         self.recent.push_back(ms(work));
         self.fresh += 1;
+    }
+
+    /// How big the picture was.
+    pub fn size(&mut self, bytes: usize) {
+        self.bytes += bytes;
+        self.biggest = self.biggest.max(bytes);
     }
 
     /// How long it took until the connections had the picture.
@@ -8327,12 +9183,14 @@ impl Meter {
         }
         let each = |sum: Duration| ms(sum) / self.pictures.max(1) as f32;
         Some(format!(
-            "{:.1} of {wanted} pictures a second while moving; ms for one: get {:.1}, compress {:.1} (most {:.1}), hand on {:.1}",
+            "{:.1} of {wanted} pictures a second while moving; ms for one: get {:.1}, compress {:.1} (most {:.1}), hand on {:.1}; kB: {:.1} (most {:.0})",
             self.steps as f32 * 1000.0 / ms(self.moving).max(1.0),
             each(self.get),
             each(self.work),
             ms(self.most),
             each(self.hand),
+            self.bytes as f32 / 1000.0 / self.pictures.max(1) as f32,
+            self.biggest as f32 / 1000.0,
         ))
     }
 }
@@ -8380,6 +9238,265 @@ impl Judge {
 
 fn ms(time: Duration) -> f32 {
     time.as_secs_f32() * 1000.0
+}
+
+/// Watches over what is on its way to one viewer.
+///
+/// Between two computers data can pile up where nobody here can see it: in Windows, in the relay,
+/// in a router. A picture that has to wait there for a second is a second old when it arrives, and
+/// so is everything behind it. But everything arrives in the order in which it was sent. So a
+/// question goes along with the pictures again and again, one that every version of the viewer sends
+/// back at once, and the answers tell two things:
+///
+/// - As long as one takes much longer than usual, too much is on its way, and no further picture is
+///   taken. There are fewer pictures then, but none of them is old.
+/// - While something is waiting, the answers follow each other as quickly as the line carries what
+///   was sent between the questions. So it is known how much that is, and `Line` can see to it that
+///   nothing has to wait in the first place.
+///
+/// Only over a short way: over a long one the answers come too late to be of use.
+#[derive(Default)]
+pub struct Flow {
+    asked: VecDeque<Question>,
+    number: i64,
+    /// All bytes handed to the connection, and when the last picture was.
+    bytes: u64,
+    begun: Option<Instant>,
+    handed: Option<Instant>,
+    /// How long an answer takes when nothing is in its way, and when that was seen last.
+    usual: Option<(Duration, Instant)>,
+    quickest: Option<Duration>,
+    /// The question that was sent when nothing else was on its way.
+    alone: i64,
+    /// The last answer: when it came, how much later than usual, and to which question.
+    answer: Option<(Instant, Duration, Question)>,
+    /// What the line carries, in bytes a millisecond.
+    seen: VecDeque<f32>,
+    carries: Option<f32>,
+    /// How many ms later than usual the last answers came.
+    late: VecDeque<(Instant, f32)>,
+    /// Since when nothing had to wait, and what was sent since then.
+    easy: Option<(Instant, u64)>,
+    /// The displays of which no picture is taken for now.
+    held: Vec<usize>,
+    /// Not before nothing is on its way any more, to see how long an answer takes then.
+    emptying: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Question {
+    number: i64,
+    at: Instant,
+    bytes: u64,
+    handed: Option<Instant>,
+}
+
+impl Flow {
+    /// A round trip up to this is a short way.
+    pub const SHORT: Duration = Duration::from_millis(60);
+    const EVERY: Duration = Duration::from_millis(40);
+    /// How much longer than usual an answer may take.
+    const MORE: Duration = Duration::from_millis(80);
+    /// After this long without an answer there is no point in waiting for it.
+    const LOST: Duration = Duration::from_millis(1500);
+    /// This much later than usual still counts as usual, and it has to be seen this often.
+    const ABOUT: Duration = Duration::from_millis(15);
+    const RENEW: Duration = Duration::from_secs(5);
+    /// A picture of so many bytes gets a question before and one after it.
+    const BIG: usize = 20_000;
+    const LATELY: Duration = Duration::from_millis(300);
+    const AT_ONCE: Duration = Duration::from_millis(2);
+
+    /// How long an answer usually takes, for a short way. It stays one when others use the line as
+    /// well and everything takes longer.
+    fn short(&self) -> Option<Duration> {
+        self.quickest.filter(|quickest| *quickest <= Self::SHORT)?;
+        self.usual.map(|u| u.0)
+    }
+
+    /// Whether too much is on its way.
+    pub fn full(&self) -> bool {
+        self.full_at(Instant::now())
+    }
+
+    fn full_at(&self, now: Instant) -> bool {
+        let (Some(usual), Some(oldest)) = (self.short(), self.asked.front()) else {
+            return false;
+        };
+        let waited = now.saturating_duration_since(oldest.at);
+        waited < usual + Self::LOST && (self.emptying || waited > usual + Self::MORE)
+    }
+
+    pub fn hold(&mut self, display: usize) {
+        self.hold_at(display, Instant::now());
+    }
+
+    fn hold_at(&mut self, display: usize, now: Instant) {
+        if !self.held.contains(&display) {
+            self.held.push(display);
+        }
+        // What takes longer all the time may have become the usual thing, because others use the
+        // line as well. That shows as soon as nothing of ours is on its way.
+        self.emptying |= self.usual.map_or(false, |u| u.1 + Self::RENEW < now);
+    }
+
+    /// Something else than a picture was handed to the connection.
+    pub fn passed(&mut self, bytes: usize) {
+        self.bytes += bytes as u64;
+    }
+
+    /// A picture is to be handed to the connection. Returns the question to send ahead of it, if
+    /// there is one to ask.
+    pub fn before(&mut self, bytes: usize) -> Option<i64> {
+        self.before_at(bytes, Instant::now())
+    }
+
+    fn before_at(&mut self, bytes: usize, now: Instant) -> Option<i64> {
+        self.begun = Some(now);
+        // One that is never answered must not stand in the way of the others for ever.
+        while self.asked.front().map_or(false, |a| a.at + Self::LOST * 4 < now) {
+            self.asked.pop_front();
+        }
+        let renew = self.asked.is_empty() && self.usual.map_or(true, |u| u.1 + Self::RENEW < now);
+        if renew {
+            self.alone = self.number - 1;
+        } else if bytes < Self::BIG
+            || self.short().is_none()
+            || self.asked.back().map_or(false, |a| a.at + Self::AT_ONCE > now)
+        {
+            return None;
+        }
+        Some(self.ask(now))
+    }
+
+    /// It was handed over. Returns the question to send after it.
+    pub fn after(&mut self, bytes: usize) -> Option<i64> {
+        self.after_at(bytes, Instant::now())
+    }
+
+    fn after_at(&mut self, bytes: usize, now: Instant) -> Option<i64> {
+        self.bytes += bytes as u64;
+        self.handed = self.begun;
+        let due = self.asked.back().map_or(true, |a| a.at + Self::EVERY <= now);
+        (due || bytes >= Self::BIG && self.short().is_some()).then(|| self.ask(now))
+    }
+
+    fn ask(&mut self, now: Instant) -> i64 {
+        // Downwards, so that they cannot be taken for the questions of the original program.
+        self.number -= 1;
+        self.asked.push_back(Question {
+            number: self.number,
+            at: now,
+            bytes: self.bytes,
+            handed: self.handed,
+        });
+        self.number
+    }
+
+    /// The answer to question `number` is here. Returns the displays of which the next picture can
+    /// be taken.
+    pub fn answered(&mut self, number: i64) -> Vec<usize> {
+        self.answered_at(number, Instant::now())
+    }
+
+    fn answered_at(&mut self, number: i64, now: Instant) -> Vec<usize> {
+        while self.asked.front().map_or(false, |a| a.number >= number) {
+            if let Some(question) = self.asked.pop_front() {
+                if question.number == number {
+                    self.learn(question, now);
+                }
+            }
+        }
+        if self.asked.is_empty() {
+            self.emptying = false;
+        }
+        if self.full_at(now) {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.held)
+    }
+
+    fn learn(&mut self, question: Question, now: Instant) {
+        let took = now.saturating_duration_since(question.at);
+        self.quickest = Some(self.quickest.map_or(took, |q| q.min(took)));
+        match self.usual {
+            Some((usual, _)) if question.number != self.alone => {
+                if took <= usual + Self::ABOUT {
+                    self.usual = Some((usual.min(took), now));
+                }
+            }
+            _ => self.usual = Some((took, now)),
+        }
+        let Some(usual) = self.short() else {
+            self.answer = None;
+            self.seen.clear();
+            self.carries = None;
+            self.late.clear();
+            return;
+        };
+        let late = took.saturating_sub(usual);
+        self.late.push_back((now, ms(late)));
+        while self.late.front().map_or(false, |l| l.0 + Self::LATELY < now) {
+            self.late.pop_front();
+        }
+        if let Some((came, late, before)) = self.answer.replace((now, late, question)) {
+            let bytes = question.bytes.saturating_sub(before.bytes);
+            // What was sent between the two questions has to have been waiting when the first of
+            // them was through. If there was a gap, the time tells nothing. And if the answers came
+            // in the same rhythm as the questions, that was ours and not that of the line.
+            let waiting = question
+                .handed
+                .map_or(false, |at| at <= before.at + late + Self::AT_ONCE);
+            let asked = ms(question.at.saturating_duration_since(before.at));
+            let time = ms(now.saturating_duration_since(came));
+            let ours = (0.8..1.25).contains(&(time / asked.max(0.1)));
+            self.unhindered(bytes, question.at);
+            if bytes >= Self::BIG as u64 / 2 && waiting && !ours {
+                let time = time.max(2.0);
+                if self.seen.len() == 5 {
+                    self.seen.pop_front();
+                }
+                self.seen.push_back(bytes as f32 / time);
+                let mut sorted: Vec<f32> = self.seen.iter().cloned().collect();
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                self.carries = Some(sorted[sorted.len() / 2]);
+            }
+        }
+    }
+
+    // As long as nothing has to wait, a line carries at least what it is given. So that is how it
+    // is noticed that it carries more than it did when it was measured.
+    fn unhindered(&mut self, bytes: u64, asked: Instant) {
+        let waited = self.late.iter().any(|l| l.1 > 35.0);
+        let Some((since, sum)) = self.easy.filter(|_| !waited) else {
+            self.easy = Some((asked, 0));
+            return;
+        };
+        let (sum, time) = (sum + bytes, ms(asked.saturating_duration_since(since)));
+        if time < 400.0 {
+            self.easy = Some((since, sum));
+            return;
+        }
+        self.easy = Some((asked, 0));
+        let given = sum as f32 / time;
+        if self.carries.map_or(false, |carries| given > carries) {
+            self.carries = Some(given);
+            self.seen.clear();
+            self.seen.push_back(given);
+        }
+    }
+
+    /// What the line carries, in bytes a millisecond, as soon as that is known, and how many ms
+    /// something had to wait there lately.
+    pub fn found(&self) -> Option<(f32, f32)> {
+        let late = self.late.iter().fold(0.0, |most: f32, l| most.max(l.1));
+        self.carries.map(|carries| (carries, late))
+    }
+
+    /// The displays that have to go on although no answer came.
+    pub fn overdue(&mut self) -> Option<Vec<usize>> {
+        (!self.held.is_empty() && !self.full()).then(|| std::mem::take(&mut self.held))
+    }
 }
 
 /// Shows the pictures of a movement at the pace at which they were taken.
@@ -8474,7 +9591,7 @@ pub fn taken(picture: &VideoFrame) -> Option<i64> {
 ''',
     "res/zy_encoder.py": r'''#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk: makes the encoders of Intel graphics chips faster.
+"""ZyDesk: makes the encoders of graphics chips faster, and big changes on the screen arrive sooner.
 
 Called by build.py before the program is compiled. The library behind the hardware encoders
 (hwcodec, a dependency that cargo downloads in the version Cargo.lock names) gives Intel's encoders
@@ -8484,6 +9601,12 @@ picture than the screen shows it: 30 pictures a second at most, whatever is aske
 After this change they are first asked for their "low power" way: it uses only the part of the chip
 that is made for encoding and is several times faster. Older chips have it for H264 only; where it
 is refused, the thorough way is used as before, but with the quickest preset.
+
+It gives the encoders no advice about the size of a picture either. They then
+spend up to two seconds' worth of the data rate on the one picture in which the whole screen
+changes, and a narrow line needs a second for it. After this change one picture may have an eighth
+of a second's worth, but always as many bytes as the program says, which is more than a page that
+scrolls needs; no limit when the viewers are close by. See `Line` in src/zy_smooth.rs.
 
 It changes the downloaded copy that is about to be compiled, nothing else. Every text to be replaced
 has to be there exactly once, otherwise the build stops. Licence: as the library itself.
@@ -8504,7 +9627,48 @@ CHANGES = [
     (UTIL_H, """bool set_others(void *priv_data, const std::string &name);
 """, """bool set_others(void *priv_data, const std::string &name);
 bool zy_is_intel(const std::string &name);
-void zy_set_speed(void *priv_data, const std::string &name, bool low_power);
+void zy_set_speed(void *priv_data, const std::string &name, bool low_power, bool limited);
+void zy_limit_picture(AVCodecContext *c, const std::string &name, int kbs);
+"""),
+    (UTIL, """namespace util_encode {
+
+void set_av_codec_ctx(AVCodecContext *c, const std::string &name, int kbs,
+""", """#include <algorithm>
+#include <atomic>
+
+// ZyDesk: how many bytes one picture may have. The program sets it; an encoder takes it over when it
+// is opened or its data rate is set. The program does not know the data rate before that, so when it
+// is opened there is also a number of milliseconds of it; 0 for no limit at all.
+static std::atomic<int> zy_ms(125), zy_least(80000);
+
+extern "C" void zy_one_picture(int ms, int least) {
+  zy_ms = ms;
+  zy_least = least;
+}
+
+namespace util_encode {
+
+void set_av_codec_ctx(AVCodecContext *c, const std::string &name, int kbs,
+"""),
+    (UTIL, """    c->profile = FF_PROFILE_HEVC_MAIN;
+  }
+}
+""", """    c->profile = FF_PROFILE_HEVC_MAIN;
+  }
+  zy_limit_picture(c, name, kbs);
+}
+"""),
+    (UTIL, """      c->rc_max_rate = c->bit_rate;
+    }
+  }
+  return true;
+}
+""", """      c->rc_max_rate = c->bit_rate;
+    }
+    zy_limit_picture(c, name, kbs);
+  }
+  return true;
+}
 """),
     (UTIL, """bool change_bit_rate(AVCodecContext *c, const std::string &name, int kbs) {
 """, """bool zy_is_intel(const std::string &name) {
@@ -8514,16 +9678,52 @@ void zy_set_speed(void *priv_data, const std::string &name, bool low_power);
 // ZyDesk: "low power" uses only the part of an Intel chip that is made for encoding. The other way
 // also needs its 3D part and takes several times as long, so it gets the quickest preset. H265 gets
 // that in any case: some drivers accept "low power" for it without having it.
-void zy_set_speed(void *priv_data, const std::string &name, bool low_power) {
+void zy_set_speed(void *priv_data, const std::string &name, bool low_power, bool limited) {
   int ret;
   if (!zy_is_intel(name))
     return;
+  if (!limited && (ret = av_opt_set_int(priv_data, "max_frame_size", -1, 0)) < 0) {
+    LOG_ERROR(std::string("qsv set max_frame_size failed, ret = ") + av_err2str(ret));
+  }
   if (low_power && (ret = av_opt_set_int(priv_data, "low_power", 1, 0)) < 0) {
     LOG_ERROR(std::string("qsv set low_power failed, ret = ") + av_err2str(ret));
   }
   if ((!low_power || name.find("hevc") != std::string::npos) &&
       (ret = av_opt_set(priv_data, "preset", "veryfast", 0)) < 0) {
     LOG_ERROR(std::string("qsv set preset failed, ret = ") + av_err2str(ret));
+  }
+}
+
+// ZyDesk: see the top of this file.
+void zy_limit_picture(AVCodecContext *c, const std::string &name, int kbs) {
+  if (kbs <= 0)
+    return;
+  const int ms = zy_ms;
+  int bytes = ms > 0 ? (int)zy_least : 0;
+  if (!avcodec_is_open(c))
+    bytes = (std::max)(kbs / 8 * ms, bytes);
+  if (name.find("nvenc") != std::string::npos) {
+    // What may come at once, in bits: a movement lives on it too, not only one picture. Without a
+    // limit as much as FFmpeg gives by itself.
+    c->rc_buffer_size = ms > 0 ? (std::min)(bytes * 12, kbs * 2000) : kbs * 2000;
+  } else if (zy_is_intel(name)) {
+    // Not its data buffer: that one cannot be changed while the encoder runs.
+    int64_t now = -1;
+    int ret;
+    if (avcodec_is_open(c) &&
+        (av_opt_get_int(c->priv_data, "max_frame_size", 0, &now) < 0 || now < 0))
+      return; // It was opened without, because the chip did not want it.
+    if ((ret = av_opt_set_int(c->priv_data, "max_frame_size",
+                              ms > 0 ? bytes : 8 << 20, 0)) < 0) {
+      LOG_ERROR(std::string("qsv set max_frame_size failed, ret = ") + av_err2str(ret));
+    }
+  } else if (name.find("_amf") != std::string::npos && ms > 0 && !avcodec_is_open(c)) {
+    // AMD's cannot be told later, so it stays the same for every line. In bits.
+    const int64_t bits = (int64_t)(std::max)(bytes, 100000) * 8;
+    int ret;
+    if ((ret = av_opt_set_int(c->priv_data, "max_au_size", bits, 0)) < 0) {
+      LOG_ERROR(std::string("amf set max_au_size failed, ret = ") + av_err2str(ret));
+    }
   }
 }
 
@@ -8534,6 +9734,7 @@ bool change_bit_rate(AVCodecContext *c, const std::string &name, int kbs) {
   const int align_ = 0;
 """, """  int32_t gop_;
   bool low_power_ = true; // ZyDesk: see util_encode::zy_set_speed
+  bool limited_ = true;
 
   const int align_ = 0;
 """),
@@ -8541,7 +9742,7 @@ bool change_bit_rate(AVCodecContext *c, const std::string &name, int kbs) {
 
     hw_device_ctx_ = av_hwdevice_ctx_alloc(encoder_->device_type_);
 """, """    util_encode::set_others(c_->priv_data, encoder_->name_);
-    util_encode::zy_set_speed(c_->priv_data, encoder_->name_, low_power_);
+    util_encode::zy_set_speed(c_->priv_data, encoder_->name_, low_power_, limited_);
 
     hw_device_ctx_ = av_hwdevice_ctx_alloc(encoder_->device_type_);
 """),
@@ -8557,19 +9758,21 @@ bool change_bit_rate(AVCodecContext *c, const std::string &name, int kbs) {
     }
   } catch (const std::exception &e) {
 """, """  try {
-    // ZyDesk: Intel's encoders are tried the fast way first.
-    for (bool low_power : {true, false}) {
+    // ZyDesk: Intel's encoders are tried the fast way first, and with a limit for one picture.
+    for (int way = 0; way < 4; way++) {
+      const bool low_power = way % 2 == 0, limited = way < 2;
       std::unique_ptr<FFmpegVRamEncoder, decltype(&ffmpeg_vram_destroy_encoder)> encoder(
           new FFmpegVRamEncoder(handle, luid, dataFormat, width,
                                 height, kbs, framerate, gop),
           ffmpeg_vram_destroy_encoder);
       encoder->low_power_ = low_power;
+      encoder->limited_ = limited;
       const bool ready = encoder->init();
       const bool intel = encoder->encoder_ &&
                          util_encode::zy_is_intel(encoder->encoder_->name_);
       if (intel) {
         LOG_INFO(encoder->encoder_->name_ + (low_power ? ", low power: " : ", quickest preset: ") +
-                 (ready ? "ready" : "not possible"));
+                 (ready ? "ready" : "not possible") + (limited ? "" : ", picture not limited"));
       }
       if (ready) {
         return encoder.release();
@@ -8584,11 +9787,12 @@ bool change_bit_rate(AVCodecContext *c, const std::string &name, int kbs) {
   RamEncodeCallback callback_ = NULL;
 """, """  int gpu_ = 0;
   bool low_power_ = true; // ZyDesk: see util_encode::zy_set_speed
+  bool limited_ = true;
   RamEncodeCallback callback_ = NULL;
 """),
     (RAM, """    util_encode::set_others(c_->priv_data, name_);
 """, """    util_encode::set_others(c_->priv_data, name_);
-    util_encode::zy_set_speed(c_->priv_data, name_, low_power_);
+    util_encode::zy_set_speed(c_->priv_data, name_, low_power_, limited_);
 """),
     (RAM, """extern "C" FFmpegRamEncoder *
 ffmpeg_ram_new_encoder(const char *name, const char *mc_name, int width,
@@ -8598,8 +9802,8 @@ ffmpeg_ram_new_encoder(const char *name, const char *mc_name, int width,
                        RamEncodeCallback callback) {
   FFmpegRamEncoder *encoder = NULL;
 """, """static FFmpegRamEncoder *
-zy_new_ram_encoder(bool low_power, const char *name, const char *mc_name, int width,
-                   int height, int pixfmt, int align, int fps, int gop,
+zy_new_ram_encoder(bool low_power, bool limited, const char *name, const char *mc_name,
+                   int width, int height, int pixfmt, int align, int fps, int gop,
                    int rc, int quality, int kbs, int q, int thread_count,
                    int gpu, int *linesize, int *offset, int *length,
                    RamEncodeCallback callback) {
@@ -8611,10 +9815,11 @@ zy_new_ram_encoder(bool low_power, const char *name, const char *mc_name, int wi
 """, """                                   gpu, callback);
     if (encoder) {
       encoder->low_power_ = low_power;
+      encoder->limited_ = limited;
       if (encoder->init(linesize, offset, length)) {
 """),
     (RAM, """extern "C" int ffmpeg_ram_encode(FFmpegRamEncoder *encoder, const uint8_t *data,
-""", """// ZyDesk: Intel's encoders are tried the fast way first.
+""", """// ZyDesk: Intel's encoders are tried the fast way first, and with a limit for one picture.
 extern "C" FFmpegRamEncoder *
 ffmpeg_ram_new_encoder(const char *name, const char *mc_name, int width,
                        int height, int pixfmt, int align, int fps, int gop,
@@ -8622,13 +9827,14 @@ ffmpeg_ram_new_encoder(const char *name, const char *mc_name, int width,
                        int gpu, int *linesize, int *offset, int *length,
                        RamEncodeCallback callback) {
   const bool intel = util_encode::zy_is_intel(name);
-  for (bool low_power : {true, false}) {
+  for (int way = 0; way < 4; way++) {
+    const bool low_power = way % 2 == 0, limited = way < 2;
     FFmpegRamEncoder *encoder = zy_new_ram_encoder(
-        low_power, name, mc_name, width, height, pixfmt, align, fps, gop, rc, quality, kbs, q,
+        low_power, limited, name, mc_name, width, height, pixfmt, align, fps, gop, rc, quality, kbs, q,
         thread_count, gpu, linesize, offset, length, callback);
     if (intel) {
       LOG_INFO(std::string(name) + (low_power ? ", low power: " : ", quickest preset: ") +
-               (encoder ? "ready" : "not possible"));
+               (encoder ? "ready" : "not possible") + (limited ? "" : ", picture not limited"));
     }
     if (encoder || !intel) {
       return encoder;
