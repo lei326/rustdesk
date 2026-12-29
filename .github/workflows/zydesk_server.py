@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 服务器程序改动脚本（版本 1）。
+"""ZyDesk 服务器程序改动脚本（版本 3）。
 
 放在仓库的 .github/workflows/ 目录里，由 my-windows-build.yml 的“编译服务器程序”那一步自动调用：
 先取官方开源版服务器（rustdesk/rustdesk-server）的一个固定版本（下面的 BASE），用本脚本改几处代码，再编译。
@@ -11,6 +11,14 @@
   哪些要补发，丢了的包大多不用重新要就能还原（见 src/zy_link.rs）。
   原来的 TCP 照常可用；不支持 UDP 的旧版软件、不通 UDP 的网络，自动还是走 TCP。
   钥匙检查、黑名单、限速、配对，两种方式完全一样。
+  （版本 2）跨国线路丢包常常是一连丢好几个。版本 1 的“修复包”只管一小组数据包，连着丢就还原不了，
+  要等对方重发，一来一回四分之一秒，画面就停一下。现在每个修复包都管最近发出去的全部数据包，
+  丢了的靠后面几帧带来的修复包就能还原；收的一方不断报告丢了多少、等了几次，发的一方据此决定
+  多发多少，线路满了就自动少发。两端都是新版本才用新办法，有一端是旧版本就还用原来的。
+  （版本 3）延迟偶尔跳高一两百毫秒：以前隔十来秒就要重新量一次线路的往返时间，量的 0.2 秒里只用
+  一半的速度；停顿之后只有几张小画面时，还会以为线路变慢了，接着来的大画面就传得慢。现在最近
+  量到过差不多的值就不用重新量，停顿之后的头几个数据包也不拿来算线路有多快。
+  传输格式没有变，新旧版本的软件都能连。
 
 二、注册服务器（hbbs）：帮两台电脑“直连”（数据不经过服务器）
   直连需要服务器在中间帮它们互相告知地址。客户端本来就会三种直连：TCP、UDP、IPv6；
@@ -35,7 +43,7 @@ import os
 import re
 import sys
 
-SERVER_VERSION = "1"
+SERVER_VERSION = "3"
 
 # 官方开源版服务器的固定版本（2026-12-05 的提交，版本号 1.1.17）。
 # 编译文件从这里读取，换版本时只改这一处（换了以后要重新核对下面的每一处改动）。
@@ -380,19 +388,24 @@ kcp-sys = { git = "https://github.com/rustdesk-org/kcp-sys", branch = "rustdesk-
 
 # 新增的文件。zy_link.rs 和客户端里的是同一个文件（客户端的在 zydesk_ui.py 里）
 NEW_FILES = {
-    "src/zy_link.rs": r'''//! Carries a session over UDP on long lines that lose packets, on top of the KCP code the direct
-//! connections already use. KCP keeps the order and confirms what arrived; this file decides when
-//! to send and what to send again:
+    "src/zy_link.rs": r'''//! Carries a session over UDP, on top of the KCP code the direct connections already use. It is made
+//! for lines that lose packets, long ones and short ones. KCP keeps the order and confirms what
+//! arrived; this file decides when to send and what to send again:
 //!
 //! - the amount on the way and the pace follow what the line really delivers, so that a narrow
 //!   line is filled but not flooded and the program is held back before seconds of pictures pile up;
 //! - a packet counts as lost once packets sent clearly later have arrived, not after a fixed wait,
 //!   so that a line that merely became slower is not loaded with everything twice;
-//! - while the line loses packets and has room, every small group of packets is followed by a few
-//!   repair packets, from which the other end rebuilds what was lost without another round trip.
+//! - repair packets come along with the data, from which the other end rebuilds what was lost
+//!   without another round trip. Each of them covers everything sent lately: lines between
+//!   continents lose several packets in a row, and then those that come with the next pictures still
+//!   help. How many are sent follows from what the other end reports and from the room on the line;
+//! - on a short line the other end asks at once for what is missing all the same.
 //!
 //! On the wire this is plain KCP: the other end may be a version without this file. That one gets
-//! plain second copies instead of repair packets, which it would not know.
+//! plain second copies instead of repair packets, which it would not know. The first versions of
+//! this file know only repair packets for small groups of packets, and get those; they take no
+//! notice of anything newer, and send no reports, by which they are recognized.
 //!
 //! The client and the server program each use their own part of this file.
 #![allow(dead_code)]
@@ -452,22 +465,63 @@ const DATAGRAM_LEN: usize = HEADER_LEN + SEGMENT_HEADER_LEN + MSS as usize;
 const MAX_KEPT: u64 = 960;
 const MAX_WINDOW: u64 = 900 * MSS;
 const MIN_WINDOW: u64 = 16 * MSS;
+/// A round trip below this makes a line a short one.
+const SHORT: Duration = Duration::from_millis(60);
+/// How long the repair packets may take before the other end is asked for what is missing, how often
+/// it is asked, and for how many packets at once.
+const ASK_AFTER: Duration = Duration::from_millis(3);
+const ASK_TIMES: u8 = 3;
+const ASK_FOR: usize = 64;
+/// Repair packets come along as if at least this share were lost.
+const LEAST_LOSS: f64 = 0.005;
+/// While nothing gets through, a short line is tried again at least this often.
+const TRY_AGAIN: Duration = Duration::from_millis(100);
+/// A line that is not full is empty again between two pictures: some round trips within this time
+/// are as quick as ever, give or take `NOISE`.
+const LATELY: Duration = Duration::from_millis(150);
+const NOISE: Duration = Duration::from_millis(5);
+const PATIENCE: Duration = Duration::from_millis(300);
+const FIRST_WAIT: Duration = Duration::from_secs(4);
+const MOST_WAIT: Duration = Duration::from_secs(60);
 /// Timers can be 16 ms late on Windows; what was due meanwhile goes out at once.
 const CATCH_UP: Duration = Duration::from_millis(20);
 /// The other end confirms in batches every 10 ms, and a second copy comes `COPY_DELAY` later.
 const REORDER: Duration = Duration::from_millis(25);
 const COPY_DELAY: Duration = Duration::from_millis(12);
 const EXTRA_BURST: f64 = 48.0 * 1024.0;
+/// On a short line repair packets may also take this part of what is sent.
+const EXTRA_PART: f64 = 0.4;
 /// Segments that share their repair packets, and what stands in front of a repair packet's data:
 /// first number 4, how many segments 1, which repair packet 1, window 2, time 4, expected 4.
 const MAX_GROUP: usize = 12;
 const REPAIR_HEAD_LEN: usize = 16;
 /// Segments remembered to rebuild others of their group from.
 const REMEMBERED: u32 = 128;
+/// Not a number of segments, but other kinds of the same packet: a report on what came in, and a
+/// repair packet that covers what was sent within `SPAN`, up to `MOST_COVERED` segments; how many
+/// there are stands in front of its data.
+const REPORT: u8 = 254;
+const COVERS: u8 = 255;
+const SPAN: Duration = Duration::from_millis(150);
+const MOST_COVERED: u32 = 96;
+/// While nothing new is sent, some more follow this long after the last segment.
+const LATER: [Duration; 3] =
+    [Duration::from_millis(20), Duration::from_millis(45), Duration::from_millis(80)];
+/// As long as less than this is lost, one for this time is enough, and on a short line for this.
+const CLEAN: f64 = 0.001;
+const SELDOM: Duration = Duration::from_millis(12);
+const SELDOM_SHORT: Duration = Duration::from_millis(100);
+/// How often the other end is told how it goes, and what counts as a long wait for a lost segment.
+const REPORT_EVERY: Duration = Duration::from_millis(200);
+const LONG_WAIT: Duration = Duration::from_millis(30);
+/// Every so often there may be a few more repair packets on a line that is not full.
+const ROOM_EVERY: Duration = Duration::from_millis(500);
 const RTT_MIN_AGE: Duration = Duration::from_secs(10);
+const RTT_NEAR: Duration = Duration::from_millis(8);
 /// Every other second both ends ask each other for a sign of life. This much silence means that
 /// the other end, or the way to it, is gone.
 const SILENCE: Duration = Duration::from_secs(10);
+const REPORT_TO_LOG: Duration = Duration::from_secs(60);
 /// How long a stream that was let go may take to deliver what was written to it.
 const LINGER: Duration = Duration::from_secs(5);
 
@@ -475,6 +529,8 @@ const LINGER: Duration = Duration::from_secs(5);
 pub struct Limits {
     /// Bytes per second that repair packets and second copies may use.
     pub extra: f64,
+    /// And this part of the data besides.
+    pub extra_part: f64,
     /// Bytes that may be on the way before anything is known about the line.
     pub first_window: u64,
     /// Send the packets that open the connection twice.
@@ -484,6 +540,7 @@ pub struct Limits {
 /// For a computer that controls or is controlled: its line is its own.
 pub const CLIENT: Limits = Limits {
     extra: 250_000.0,
+    extra_part: 0.5,
     first_window: 112 * 1024,
     greet_twice: true,
 };
@@ -573,6 +630,13 @@ struct Control {
     rtt_min: Option<Duration>,
     rtt_min_at: Instant,
     rtt_probe: Option<(Instant, Option<Duration>)>,
+    /// The quickest round trip since that moment, and in the same time before it.
+    lately: (Instant, Duration, Duration),
+    /// See `see_whether_easy`.
+    easy: bool,
+    easy_again: Instant,
+    easy_wait: Duration,
+    full_since: Option<Instant>,
     /// (round, bytes per second), highest first.
     rates: VecDeque<(u64, f64)>,
     round: u64,
@@ -597,6 +661,9 @@ struct Control {
     loss_in: f64,
     /// What the other end says about this direction, once it has shown that it can.
     told_loss: Option<f64>,
+    /// What has not come in yet although something later has: number, when to ask for it, and how
+    /// often that has been done.
+    missing: VecDeque<(u32, Instant, u8)>,
 
     // Repair packets.
     group_from: u32,
@@ -604,9 +671,50 @@ struct Control {
     repairs: VecDeque<Repairs>,
     rebuilt: u64,
 
+    // Repair packets that cover everything sent lately, on the way out.
+    /// The last report from the other end, which thereby says that it knows them.
+    told: Option<Report>,
+    /// So many times the usual number of them, and when that was changed last.
+    care: f64,
+    care_at: Instant,
+    /// The most that do not fill the line, when that was changed last, and when it was full.
+    room: f64,
+    room_at: Instant,
+    full_at: Option<Instant>,
+    /// How many are due, segments that have none yet, when the last one was sent, and how many
+    /// times some more have followed since the last segment.
+    due: f64,
+    bare: u32,
+    covered_at: Instant,
+    later: usize,
+    number: u8,
+    /// When segments were sent for the first time: number of the first one at that moment.
+    history: VecDeque<(Instant, u32)>,
+    // And on the way in.
+    puzzle: repair::Puzzle,
+    /// The front part of the latest one.
+    repair_head: Bytes,
+    /// What has not come in yet although something later has, and since when.
+    gaps: HashMap<u32, Instant>,
+    /// How often something had to wait long for a lost segment, and when that was the last time.
+    waits: u16,
+    waited_at: Instant,
+    longest: Duration,
+    /// When to report next, as soon as there is something to report.
+    report_at: Instant,
+    news: bool,
+
     extra_budget: f64,
     extra_budget_at: Instant,
     limits: Limits,
+}
+
+/// What one end tells the other about the segments that come in.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Report {
+    /// The part of them that is lost on the way.
+    loss: f64,
+    waits: u16,
 }
 
 /// Repair packets that wait for enough of their group to arrive.
@@ -662,6 +770,11 @@ impl Control {
             rtt_min: None,
             rtt_min_at: now,
             rtt_probe: None,
+            lately: (now, Duration::ZERO, Duration::ZERO),
+            easy: false,
+            easy_again: now,
+            easy_wait: FIRST_WAIT,
+            full_since: None,
             rates: VecDeque::new(),
             round: 0,
             round_ends: 0,
@@ -681,10 +794,31 @@ impl Control {
             missed_in: 0,
             loss_in: 0.0,
             told_loss: None,
+            missing: VecDeque::new(),
             group_from: 0,
             remembered: HashMap::new(),
             repairs: VecDeque::new(),
             rebuilt: 0,
+            told: None,
+            care: 2.0,
+            care_at: now,
+            room: 0.4,
+            room_at: now,
+            full_at: None,
+            due: 0.0,
+            bare: 0,
+            covered_at: now,
+            later: LATER.len(),
+            number: 0,
+            history: VecDeque::new(),
+            puzzle: Default::default(),
+            repair_head: Bytes::new(),
+            gaps: HashMap::new(),
+            waits: 0,
+            waited_at: now,
+            longest: Duration::ZERO,
+            report_at: now,
+            news: false,
             extra_budget: EXTRA_BURST,
             extra_budget_at: now,
             limits,
@@ -693,6 +827,62 @@ impl Control {
 
     fn rate(&self) -> f64 {
         self.rates.front().map_or(0.0, |r| r.1)
+    }
+
+    /// Whether what is sent now tells nothing about how much the line carries: there was nothing more
+    /// to send, or this is the first after a pause. Small pictures with pauses in between would make a
+    /// quick line look slow, and the next big one would be sent as slowly as that.
+    fn app_limited(&self) -> bool {
+        self.app_limited_until > 0 && self.delivered <= self.app_limited_until
+    }
+
+    fn short(&self) -> bool {
+        self.rtt_min.map_or(false, |rtt| rtt < SHORT)
+    }
+
+    /// Whether the repair packets come along until it turns out that they fill the line. For an
+    /// older version at the other end that is tried again after a while, each time a longer one.
+    fn see_whether_easy(&mut self, now: Instant) {
+        let quickest = self.lately.1.min(self.lately.2);
+        let rtt = self.rtt_min.unwrap_or_default();
+        let full = quickest > rtt + NOISE.max(rtt / 12);
+        if self.told.is_some() {
+            // Their number can be chosen, so it goes down as soon as the round trip gets longer,
+            // and up again little by little. What was changed shows a round trip later.
+            let since = now.saturating_duration_since(self.room_at);
+            if full && since > self.srtt.unwrap_or_default() + LATELY {
+                self.room = (self.share() * 0.5).max(0.05);
+                self.room_at = now;
+                self.full_at = Some(now);
+            } else if !full && since > ROOM_EVERY {
+                let lately_full =
+                    self.full_at.map_or(false, |at| now.saturating_duration_since(at) < MOST_WAIT);
+                self.room = (self.room * 1.25).min(if lately_full { 0.5 } else { 1.5 });
+                self.room_at = now;
+            }
+        }
+        if !full {
+            self.full_since = None;
+            self.easy = self.easy || now >= self.easy_again;
+        } else {
+            let since = *self.full_since.get_or_insert(now);
+            // A radio link that pauses for a moment looks the same, but not for so long.
+            if self.easy && now.saturating_duration_since(since) > PATIENCE {
+                self.easy = false;
+                let long_ago = now.saturating_duration_since(self.easy_again) > MOST_WAIT;
+                self.easy_wait = if long_ago { FIRST_WAIT } else { (self.easy_wait * 2).min(MOST_WAIT) };
+                self.easy_again = now + self.easy_wait;
+            }
+        }
+    }
+
+    /// How much later than a missing packet another one must have been sent, and arrived, before
+    /// the missing one counts as lost.
+    fn slack(&self) -> Duration {
+        match self.rtt_min {
+            Some(rtt) if rtt < SHORT => (rtt / 4).max(Duration::from_millis(5)),
+            _ => REORDER.max(self.srtt.unwrap_or_default() / 8),
+        }
     }
 
     /// In the network, or given to KCP and about to be.
@@ -760,11 +950,16 @@ impl Control {
             return None;
         }
         let wait = match self.srtt {
+            Some(srtt) if self.short() => {
+                srtt + (self.rttvar * 4).max(Duration::from_millis(12)) + self.slack()
+            }
             Some(srtt) => srtt + (self.rttvar * 4).max(Duration::from_millis(20)) + REORDER,
             None => Duration::from_millis(600),
         };
-        // Twice in quick succession, then less and less often.
-        Some(self.last_sent_at + wait * (1 << self.tail_probes.saturating_sub(1).min(4)))
+        // A line that was interrupted for half a second must not stay silent for the same time
+        // again afterwards, so this goes on at the same pace.
+        let next = wait * (1 << self.tail_probes.saturating_sub(1).min(4));
+        Some(self.last_sent_at + next.min(wait.max(TRY_AGAIN)))
     }
 
     /// What to do now, or when to ask again.
@@ -856,13 +1051,15 @@ impl Control {
         self.next_send = from + Duration::from_secs_f64(n as f64 / self.pace());
     }
 
-    /// Whether the line can take `n` bytes beyond what is needed: only one that loses packets and
-    /// is far from full gets them.
+    /// Whether the line can take `n` bytes beyond what is needed: only one that loses packets, or an
+    /// easy one, and only if it is far from full. `share` sees to that by itself.
     fn spare(&mut self, n: usize, now: Instant) -> bool {
         let since = now.saturating_duration_since(self.extra_budget_at).as_secs_f64();
         self.extra_budget_at = now;
         self.extra_budget = (self.extra_budget + since * self.limits.extra).min(EXTRA_BURST);
-        if !self.lossy || self.pipe() > self.window() * 3 / 4 || self.extra_budget < n as f64 {
+        let room = self.told.is_some()
+            || (self.lossy || self.easy) && self.pipe() <= self.window() * 3 / 4;
+        if !room || self.extra_budget < n as f64 {
             return false;
         }
         self.extra_budget -= n as f64;
@@ -874,11 +1071,24 @@ impl Control {
     fn repair_packets(&mut self, now: Instant) -> Vec<BytesMut> {
         let count = self.next_sn.wrapping_sub(self.group_from) as usize;
         let more = !self.queue.is_empty() || self.handed > self.emitted;
+        if self.told.is_some() {
+            self.group_from = self.next_sn;
+            // At least one behind every picture, so that a single loss is made good at once.
+            let clean = self.told.map_or(false, |t| t.loss < CLEAN);
+            let seldom = if self.short() { SELDOM_SHORT } else { SELDOM };
+            let one = self.bare > 0
+                && !more
+                && !(clean && now.saturating_duration_since(self.covered_at) < seldom);
+            let n = (self.due as usize).max(one as usize);
+            self.due = (self.due - n as f64).max(0.0);
+            return self.cover(n, now);
+        }
         if count == 0 || count < MAX_GROUP && more {
             return Vec::new();
         }
         let from = std::mem::replace(&mut self.group_from, self.next_sn);
-        let Some(loss) = self.told_loss.filter(|_| self.lossy && count <= MAX_GROUP) else {
+        let wanted = self.lossy || self.easy;
+        let Some(loss) = self.told_loss.filter(|_| wanted && count <= MAX_GROUP) else {
             return Vec::new();
         };
         let data: Vec<Bytes> = (0..count)
@@ -891,7 +1101,7 @@ impl Control {
             return Vec::new();
         }
         let len = data.iter().map(|d| d.len()).max().unwrap_or(0) + 2;
-        let want = repair::how_many(count, len, loss);
+        let want = repair::how_many(count, len, loss.max(LEAST_LOSS), self.short());
         let time = self.time_out(now);
         let mut packets = Vec::with_capacity(want);
         for which in 0..want {
@@ -912,6 +1122,133 @@ impl Control {
         packets
     }
 
+    /// How many repair packets a segment gets.
+    fn share(&self) -> f64 {
+        let loss = self.told.map_or(0.0, |t| t.loss);
+        let usual = if loss >= CLEAN {
+            0.12 + 2.5 * loss
+        } else if self.short() {
+            // A lost packet is sent again before anyone notices.
+            0.03
+        } else {
+            0.08
+        };
+        (usual * self.care).min(self.room)
+    }
+
+    /// `n` repair packets, each of which covers everything sent lately.
+    fn cover(&mut self, n: usize, now: Instant) -> Vec<BytesMut> {
+        while self.history.front().map_or(false, |h| now.saturating_duration_since(h.0) > SPAN) {
+            self.history.pop_front();
+        }
+        let Some(&(_, oldest)) = self.history.front().filter(|_| n > 0) else {
+            return Vec::new();
+        };
+        let many = self.next_sn.wrapping_sub(oldest).min(MOST_COVERED).min(self.sent.len() as u32);
+        let mut from = self.sent.len() - many as usize;
+        // KCP has numbered it but it never got here, so its data is not known.
+        if let Some(i) = self.sent.range(from..).rposition(|s| s.state == State::Unseen) {
+            from += i + 1;
+        }
+        // What has arrived already need not stand in front.
+        while self.sent.get(from).map_or(false, |s| s.state == State::Arrived) {
+            from += 1;
+        }
+        let data: Vec<Bytes> =
+            self.sent.range(from..).map(|s| s.segment.slice(SEGMENT_HEADER_LEN..)).collect();
+        let Some(len) = data.iter().map(|d| d.len()).max().map(|len| len + 2) else {
+            return Vec::new();
+        };
+        let first = self.first_sn.wrapping_add(from as u32);
+        let time = self.time_out(now);
+        let mut packets = Vec::with_capacity(n);
+        for _ in 0..n {
+            if !self.spare(HEADER_LEN + REPAIR_HEAD_LEN + 1 + len, now) {
+                break;
+            }
+            self.number = (self.number + 1) % 128;
+            let mut out = BytesMut::with_capacity(HEADER_LEN + REPAIR_HEAD_LEN + 1 + len);
+            out.extend_from_slice(&self.header);
+            out[12] = FLAG_REPAIR;
+            out.extend_from_slice(&first.to_le_bytes());
+            out.extend_from_slice(&[COVERS, self.number]);
+            out.extend_from_slice(&self.window_out);
+            out.extend_from_slice(&time);
+            out.extend_from_slice(&self.expected_out);
+            out.extend_from_slice(&[data.len() as u8]);
+            out.extend_from_slice(&repair::sum(self.number, first, &data, len));
+            packets.push(out);
+            self.bare = 0;
+            self.covered_at = now;
+        }
+        packets
+    }
+
+    /// When some more repair packets are due although nothing new was sent.
+    fn later_at(&self) -> Option<Instant> {
+        let wait = LATER.get(self.later)?;
+        let (last, _) = self.history.back()?;
+        (self.told.is_some() && self.on_the_way > 0).then(|| *last + *wait)
+    }
+
+    fn report_due(&self) -> Option<Instant> {
+        (self.news && self.told_loss.is_some()).then_some(self.report_at)
+    }
+
+    /// When to call `extras` next.
+    fn extras_at(&self) -> Option<Instant> {
+        match (self.later_at(), self.report_due()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// What has to be sent although there is nothing new: some more repair packets for the last
+    /// segments, and the report to the other end.
+    fn extras(&mut self, now: Instant) -> Vec<BytesMut> {
+        let mut out = Vec::new();
+        if self.later_at().map_or(false, |at| at <= now) {
+            self.later += 1;
+            let lately = self.history.len().min(32) as f64;
+            out = self.cover((self.share() * lately * 0.5).ceil() as usize, now);
+        }
+        if self.report_due().map_or(false, |at| at <= now) {
+            self.news = false;
+            self.report_at = now + REPORT_EVERY;
+            let mut report = BytesMut::with_capacity(HEADER_LEN + REPAIR_HEAD_LEN + 4);
+            report.extend_from_slice(&self.header);
+            report[12] = FLAG_REPAIR;
+            report.extend_from_slice(&[0; REPAIR_HEAD_LEN]);
+            report[HEADER_LEN + 4] = REPORT;
+            report.extend_from_slice(&((self.loss_in * 1e4).ceil() as u16).to_le_bytes());
+            report.extend_from_slice(&self.waits.to_le_bytes());
+            out.push(report);
+        }
+        out
+    }
+
+    fn on_report(&mut self, report: &[u8], now: Instant) {
+        let word = |at: usize| u16::from_le_bytes([report[at], report[at + 1]]);
+        if report.len() < 4 {
+            return;
+        }
+        let report = Report { loss: word(0) as f64 / 1e4, waits: word(2) };
+        let Some(before) = self.told.replace(report) else {
+            self.care_at = now;
+            return;
+        };
+        // Whatever is changed shows in the reports a round trip later.
+        let since = now.saturating_duration_since(self.care_at);
+        let more = report.waits.wrapping_sub(before.waits) as i16;
+        if more > 0 && since > self.srtt.unwrap_or_default() + REPORT_EVERY * 2 {
+            self.care = (self.care * 1.6).min(4.0);
+            self.care_at = now;
+        } else if since > Duration::from_secs(10) {
+            self.care = (self.care * 0.85).max(1.0);
+            self.care_at = now;
+        }
+    }
+
     /// KCP's clock, as far as its last datagram tells.
     fn time_out(&self, now: Instant) -> [u8; 4] {
         let since = now.saturating_duration_since(self.clock.1).as_millis() as u32;
@@ -919,14 +1256,26 @@ impl Control {
     }
 
     /// Takes a repair packet in; returns the segments that can be rebuilt with it.
-    fn on_repair(&mut self, datagram: Bytes) -> Vec<BytesMut> {
+    fn on_repair(&mut self, datagram: Bytes, now: Instant) -> Vec<BytesMut> {
         let head = HEADER_LEN + REPAIR_HEAD_LEN;
         if datagram.len() < head + 2 {
             return Vec::new();
         }
         let from = u32::from_le_bytes([datagram[14], datagram[15], datagram[16], datagram[17]]);
         let (count, which) = (datagram[18] as usize, datagram[19]);
-        if count == 0 || count > MAX_GROUP || which as usize >= repair::MOST {
+        match datagram[18] {
+            0 => {
+                self.on_asked(&datagram[head..], which as usize, now);
+                return Vec::new();
+            }
+            REPORT => {
+                self.on_report(&datagram[head..], now);
+                return Vec::new();
+            }
+            COVERS => return self.on_cover(from, which, &datagram, now),
+            _ => {}
+        }
+        if count > MAX_GROUP || which as usize >= repair::MOST {
             return Vec::new();
         }
         // Everything of an old group has long been sent again.
@@ -945,10 +1294,75 @@ impl Control {
                 self.repairs.push_back(Repairs { from, count, packets: vec![(which, datagram)] });
             }
         }
-        self.rebuild(from)
+        self.rebuild(from, now)
     }
 
-    fn rebuild(&mut self, sn: u32) -> Vec<BytesMut> {
+    /// Takes in a repair packet that covers a run of segments.
+    fn on_cover(&mut self, from: u32, which: u8, datagram: &Bytes, now: Instant) -> Vec<BytesMut> {
+        let head = HEADER_LEN + REPAIR_HEAD_LEN + 1;
+        let many = datagram[head - 1] as u32;
+        let after = from.wrapping_add(many);
+        if many == 0 || many > MOST_COVERED || after.wrapping_sub(self.next_in) as i32 > 1024 {
+            return Vec::new();
+        }
+        // It also tells that segments were sent of which nothing was seen yet.
+        self.expect(after, now);
+        let known: Vec<Option<Bytes>> =
+            (0..many).map(|i| self.remembered.get(&from.wrapping_add(i)).cloned()).collect();
+        let mut missing = (0..many).filter(|&i| known[i as usize].is_none()).peekable();
+        if missing.peek().is_none()
+            || missing.any(|i| !self.gaps.contains_key(&from.wrapping_add(i)))
+        {
+            // Nothing is missing, or some of it came in too long ago.
+            return Vec::new();
+        }
+        self.repair_head = datagram.slice(..HEADER_LEN + REPAIR_HEAD_LEN);
+        let found = self.puzzle.add(which, from, &known, &datagram[head..]);
+        self.found(found, now)
+    }
+
+    /// Makes KCP's segments of what was worked out.
+    fn found(&mut self, found: Vec<(u32, Vec<u8>)>, now: Instant) -> Vec<BytesMut> {
+        let mut out = Vec::with_capacity(found.len());
+        for (sn, data) in found {
+            if self.gaps.contains_key(&sn) {
+                out.push(kcp_segment(&self.repair_head, sn, &data));
+                self.remembered.insert(sn, data.into());
+                self.filled(sn, now);
+                self.rebuilt += 1;
+            }
+        }
+        out
+    }
+
+    /// Something up to this number was sent, so whatever has not come in yet is missing.
+    fn expect(&mut self, up_to: u32, now: Instant) {
+        while up_to.wrapping_sub(self.next_in) as i32 > 0 {
+            self.missed_in += 1;
+            if !self.remembered.contains_key(&self.next_in) {
+                self.gaps.insert(self.next_in, now);
+            }
+            self.next_in = self.next_in.wrapping_add(1);
+        }
+    }
+
+    /// A segment that was missing is there.
+    fn filled(&mut self, sn: u32, now: Instant) {
+        let Some(since) = self.gaps.remove(&sn) else {
+            return;
+        };
+        let waited = now.saturating_duration_since(since);
+        if waited > LONG_WAIT {
+            // Several at once are one wait.
+            if now.saturating_duration_since(self.waited_at) > LONG_WAIT {
+                self.waits = self.waits.wrapping_add(1);
+            }
+            self.waited_at = now;
+            self.longest = self.longest.max(waited);
+        }
+    }
+
+    fn rebuild(&mut self, sn: u32, now: Instant) -> Vec<BytesMut> {
         let Some(at) = self.repairs.iter().position(|r| (sn.wrapping_sub(r.from) as usize) < r.count) else {
             return Vec::new();
         };
@@ -968,22 +1382,71 @@ impl Control {
         let mut out = Vec::with_capacity(found.len());
         for (i, data) in found {
             let sn = from.wrapping_add(i as u32);
-            let mut d = BytesMut::with_capacity(HEADER_LEN + SEGMENT_HEADER_LEN + data.len());
-            d.extend_from_slice(&last[..HEADER_LEN]);
-            d[12] = FLAG_DATA | FLAG_ACK;
-            d.extend_from_slice(&last[..4]);
-            d.extend_from_slice(&[CMD_PUSH, 0]);
-            d.extend_from_slice(&last[20..22]);
-            d.extend_from_slice(&last[22..26]);
-            d.extend_from_slice(&sn.to_le_bytes());
-            d.extend_from_slice(&last[26..30]);
-            d.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            d.extend_from_slice(&data);
+            out.push(kcp_segment(&last, sn, &data));
             self.remembered.insert(sn, data.into());
+            self.missing.retain(|m| m.0 != sn);
+            self.filled(sn, now);
             self.rebuilt += 1;
-            out.push(d);
         }
         out
+    }
+
+    /// What can be rebuilt now that these segments have come in.
+    fn solve(&mut self, datagram: &Bytes, now: Instant) -> Vec<BytesMut> {
+        let mut out = Vec::new();
+        for s in segments(datagram).filter(|s| s.cmd == CMD_PUSH) {
+            out.append(&mut self.rebuild(s.sn, now));
+            let found = self.puzzle.known(s.sn, &s.bytes[SEGMENT_HEADER_LEN..]);
+            out.append(&mut self.found(found, now));
+        }
+        out
+    }
+
+    /// The question for what is missing, once it is time for it. It looks like a repair packet for
+    /// no segments, which a version that does not know the question drops.
+    fn ask(&mut self, now: Instant) -> Option<BytesMut> {
+        if !self.missing.iter().any(|m| m.1 <= now) {
+            return None;
+        }
+        // The answer takes a round trip; ask again if it does not come.
+        let wait = self.srtt.unwrap_or(SHORT) + (self.rttvar * 2).max(Duration::from_millis(8));
+        let mut out = BytesMut::with_capacity(HEADER_LEN + REPAIR_HEAD_LEN + 4 * ASK_FOR);
+        out.extend_from_slice(&self.header);
+        out[12] = FLAG_REPAIR;
+        out.extend_from_slice(&[0; REPAIR_HEAD_LEN]);
+        let mut n = 0;
+        for m in self.missing.iter_mut().filter(|m| m.1 <= now).take(ASK_FOR) {
+            out.extend_from_slice(&m.0.to_le_bytes());
+            m.1 = now + wait;
+            m.2 += 1;
+            n += 1;
+        }
+        out[HEADER_LEN + 5] = n;
+        self.missing.retain(|m| m.2 < ASK_TIMES);
+        Some(out)
+    }
+
+    fn ask_at(&self) -> Option<Instant> {
+        self.missing.iter().map(|m| m.1).min()
+    }
+
+    /// The other end asks for `n` segments. Those of which a copy is still under way are left alone.
+    fn on_asked(&mut self, list: &[u8], n: usize, now: Instant) {
+        if !self.short() {
+            // On a long line the repair packets and the confirmations tell in time.
+            return;
+        }
+        let under_way = self.rtt_min.unwrap_or_default() * 3 / 4;
+        for sn in list.chunks_exact(4).take(n) {
+            let sn = u32::from_le_bytes([sn[0], sn[1], sn[2], sn[3]]);
+            let i = sn.wrapping_sub(self.first_sn) as usize;
+            let gone = |s: &Sent| {
+                s.state == State::OnTheWay && now.saturating_duration_since(s.at) >= under_way
+            };
+            if self.sent.get(i).map_or(false, gone) {
+                self.mark_lost(i);
+            }
+        }
     }
 
     /// Looks at a datagram KCP wants to send. Returns what should really go out, and whether a
@@ -1032,12 +1495,24 @@ impl Control {
                     delivered: self.delivered,
                     delivered_at: self.delivered_at,
                     first_sent_at: self.first_sent_at,
-                    app_limited: self.delivered < self.app_limited_until,
+                    app_limited: self.app_limited(),
                 };
                 let len = self.sent[i].len();
                 self.emitted += len;
                 self.on_the_way += len;
                 self.last_sent_at = now;
+                if self.told.is_some() {
+                    self.extra_budget += len as f64 * self.limits.extra_part;
+                    self.due += self.share();
+                    self.bare += 1;
+                    self.later = 0;
+                } else if self.easy {
+                    self.extra_budget += len as f64 * EXTRA_PART;
+                }
+                self.history.push_back((now, s.sn));
+                while self.history.len() > MOST_COVERED as usize {
+                    self.history.pop_front();
+                }
             }
             out.extend_from_slice(s.bytes);
         }
@@ -1058,7 +1533,7 @@ impl Control {
         let mut out = BytesMut::with_capacity(DATAGRAM_LEN);
         while let Some(&sn) = self.lost.front() {
             let time = self.time_out(now);
-            let app_limited = self.delivered < self.app_limited_until;
+            let app_limited = self.app_limited();
             let i = sn.wrapping_sub(self.first_sn) as usize;
             match self.sent.get_mut(i) {
                 Some(s) if s.state == State::Lost => {
@@ -1135,7 +1610,7 @@ impl Control {
             if s.cmd == CMD_ACK {
                 self.arrived(s.sn.wrapping_sub(self.first_sn) as usize, now);
             } else if s.cmd == CMD_PUSH {
-                self.note_incoming(s.sn, datagram.slice_ref(&s.bytes[SEGMENT_HEADER_LEN..]));
+                self.note_incoming(s.sn, datagram.slice_ref(&s.bytes[SEGMENT_HEADER_LEN..]), now);
             }
         }
         if self.delivered == before {
@@ -1143,7 +1618,7 @@ impl Control {
         }
         self.tail_probes = 0;
         if let Some(newest) = self.newest_arrived {
-            let slack = REORDER.max(self.srtt.unwrap_or_default() / 8);
+            let slack = self.slack();
             for i in 0..self.sent.len() {
                 if self.sent[i].state == State::OnTheWay && self.sent[i].at + slack <= newest {
                     self.mark_lost(i);
@@ -1157,10 +1632,27 @@ impl Control {
         KNOWS_REPAIR | (self.loss_in * 100.0).ceil().min(100.0) as u8
     }
 
-    fn note_incoming(&mut self, sn: u32, data: Bytes) {
+    fn note_incoming(&mut self, sn: u32, data: Bytes, now: Instant) {
         let ahead = sn.wrapping_sub(self.next_in);
-        if ahead < 1024 {
-            self.missed_in += ahead;
+        self.news = true;
+        if ahead >= 1024 {
+            self.missing.retain(|m| m.0 != sn);
+            let since = self.gaps.get(&sn).map(|since| now.saturating_duration_since(*since));
+            if since.map_or(false, |since| since < self.rtt_min.map_or(REORDER, |rtt| rtt / 2)) {
+                // It was not sent again within that time, so it was only overtaken by others.
+                self.missed_in = self.missed_in.saturating_sub(1);
+                self.came_in += 1;
+            }
+            self.filled(sn, now);
+        } else {
+            if ahead > 0 && self.told_loss.is_some() && self.short() {
+                for sn in (0..ahead.min(ASK_FOR as u32)).map(|i| self.next_in.wrapping_add(i)) {
+                    if !self.remembered.contains_key(&sn) {
+                        self.missing.push_back((sn, now + ASK_AFTER, 0));
+                    }
+                }
+            }
+            self.expect(sn, now);
             self.came_in += 1;
             self.next_in = sn.wrapping_add(1);
             let all = self.missed_in + self.came_in;
@@ -1263,6 +1755,12 @@ impl Control {
     }
 
     fn note_round_trip(&mut self, rtt: Duration, app_limited: bool, now: Instant) {
+        if now.saturating_duration_since(self.lately.0) > LATELY {
+            self.lately = (now, rtt, self.lately.1);
+        } else {
+            self.lately.1 = self.lately.1.min(rtt);
+        }
+        self.see_whether_easy(now);
         match (self.srtt, self.rtt_min) {
             (Some(srtt), Some(_)) => {
                 let off = if rtt > srtt { rtt - srtt } else { srtt - rtt };
@@ -1280,8 +1778,14 @@ impl Control {
         if self.rtt_min.map_or(true, |m| rtt <= m) {
             self.rtt_min = Some(rtt);
             self.rtt_min_at = now;
+        } else if self.rtt_min.map_or(false, |m| rtt <= m + RTT_NEAR) {
+            // As short as that only if hardly anything waits on the line: nothing to find out, and
+            // no need to hold back what is to be sent.
+            self.rtt_min_at = now;
         } else if self.rtt_probe.is_none() && now.saturating_duration_since(self.rtt_min_at) > RTT_MIN_AGE {
-            if app_limited {
+            // Repair packets can fill a long line as well.
+            let full = !self.short() && self.full_at.map_or(false, |at| at > self.rtt_min_at);
+            if app_limited && !full {
                 // The line is not full, so this is what the round trip is by now.
                 self.rtt_min = Some(rtt);
                 self.rtt_min_at = now;
@@ -1296,6 +1800,8 @@ impl Control {
 /// Rebuilding lost packets: a Reed-Solomon code over bytes. Any `m` repair packets of a group
 /// bring back any `m` of its segments.
 mod repair {
+    use std::sync::OnceLock;
+
     /// Repair packets for one group at most.
     pub const MOST: usize = 12;
 
@@ -1339,16 +1845,19 @@ mod repair {
         inv((128 + which) ^ i as u8)
     }
 
+    /// Every product there is: looking it up is the quickest way without special instructions.
+    fn products() -> &'static [[u8; 256]] {
+        static PRODUCTS: OnceLock<Vec<[u8; 256]>> = OnceLock::new();
+        PRODUCTS.get_or_init(|| {
+            (0..=255).map(|a| std::array::from_fn(|b| mul(a, b as u8))).collect()
+        })
+    }
+
     /// to += k * from, where `from` may be shorter.
     fn add(to: &mut [u8], from: &[u8], k: u8) {
-        if k == 0 {
-            return;
-        }
-        let k = TABLES.log[k as usize] as usize;
+        let times = &products()[k as usize];
         for (t, &f) in to.iter_mut().zip(from) {
-            if f != 0 {
-                *t ^= TABLES.exp[k + TABLES.log[f as usize] as usize];
-            }
+            *t ^= times[f as usize];
         }
     }
 
@@ -1359,9 +1868,14 @@ mod repair {
     }
 
     /// Repair packets for `n` segments so that too many of all packets are rarely lost: once in a
-    /// hundred groups, or in five hundred small ones, where more of them cost next to nothing.
-    pub fn how_many(n: usize, len: usize, loss: f64) -> usize {
-        let often_enough = if n * len <= 1500 { 0.998 } else { 0.99 };
+    /// hundred groups, or in five hundred small ones, where more of them cost next to nothing. On a
+    /// short line, which mostly has room, once in a thousand.
+    pub fn how_many(n: usize, len: usize, loss: f64, short: bool) -> usize {
+        let often_enough = match (short, n * len <= 1500) {
+            (true, _) => 0.999,
+            (false, true) => 0.998,
+            (false, false) => 0.99,
+        };
         // Losses come in bursts, so count on a little more than the average.
         let p = (loss * 1.2).clamp(0.0, 0.5);
         let most = MOST.min(n + 3);
@@ -1448,9 +1962,215 @@ mod repair {
         Some(found)
     }
 
+    /// The factor of segment `sn` in repair packet `number` of those that cover a run of segments.
+    /// Within 128 of each no two are alike.
+    fn factor_of(number: u8, sn: u32) -> u8 {
+        factor(number % 128, (sn % 128) as usize)
+    }
+
+    /// Repair packet `number` for the segments from `first` on.
+    pub fn sum(number: u8, first: u32, data: &[impl AsRef<[u8]>], len: usize) -> Vec<u8> {
+        let mut out = vec![0; len];
+        for (d, sn) in data.iter().zip(0u32..) {
+            add_segment(&mut out, d.as_ref(), factor_of(number, first.wrapping_add(sn)));
+        }
+        out
+    }
+
+    /// Works lost segments out of repair packets that each cover a run of segments: every one of
+    /// them is an equation, and there have to be as many as there are unknown segments in them.
+    #[derive(Default)]
+    pub struct Puzzle {
+        rows: Vec<Row>,
+    }
+
+    /// The sum of some unknown segments, each times its factor. The first one has the factor 1 and
+    /// is in no other row.
+    struct Row {
+        unknown: Vec<(u32, u8)>,
+        sum: Vec<u8>,
+    }
+
+    impl Row {
+        fn factor(&self, sn: u32) -> Option<u8> {
+            self.unknown.iter().find(|u| u.0 == sn).map(|u| u.1)
+        }
+
+        /// self += k * row
+        fn add(&mut self, row: &Row, k: u8) {
+            if self.sum.len() < row.sum.len() {
+                self.sum.resize(row.sum.len(), 0);
+            }
+            add(&mut self.sum, &row.sum, k);
+            for &(sn, f) in &row.unknown {
+                let f = mul(f, k);
+                match self.unknown.iter().position(|u| u.0 == sn) {
+                    Some(i) if self.unknown[i].1 == f => {
+                        self.unknown.remove(i);
+                    }
+                    Some(i) => self.unknown[i].1 ^= f,
+                    None => self.unknown.push((sn, f)),
+                }
+            }
+        }
+    }
+
+    impl Puzzle {
+        const MOST: usize = 96;
+
+        /// Takes in repair packet `number` for `known.len()` segments from `first` on. Returns
+        /// those that are found out with it.
+        pub fn add(
+            &mut self,
+            number: u8,
+            first: u32,
+            known: &[Option<impl AsRef<[u8]>>],
+            packet: &[u8],
+        ) -> Vec<(u32, Vec<u8>)> {
+            let mut row = Row { unknown: Vec::new(), sum: packet.to_vec() };
+            for (data, i) in known.iter().zip(0u32..) {
+                let sn = first.wrapping_add(i);
+                let k = factor_of(number, sn);
+                match data {
+                    Some(data) if data.as_ref().len() + 2 > packet.len() => return Vec::new(),
+                    Some(data) => add_segment(&mut row.sum, data.as_ref(), k),
+                    None => row.unknown.push((sn, k)),
+                }
+            }
+            if self.rows.len() >= Self::MOST {
+                self.rows.remove(0);
+            }
+            self.place(row);
+            self.solved()
+        }
+
+        /// Segment `sn` has come in by itself.
+        pub fn known(&mut self, sn: u32, data: &[u8]) -> Vec<(u32, Vec<u8>)> {
+            if self.rows.iter().all(|r| r.factor(sn).is_none()) {
+                return Vec::new();
+            }
+            let (with, without): (Vec<Row>, Vec<Row>) =
+                self.rows.drain(..).partition(|r| r.factor(sn).is_some());
+            self.rows = without;
+            for mut row in with {
+                let k = row.factor(sn).unwrap_or(0);
+                if data.len() + 2 > row.sum.len() {
+                    // Not made from this segment.
+                    continue;
+                }
+                add_segment(&mut row.sum, data, k);
+                row.unknown.retain(|u| u.0 != sn);
+                self.place(row);
+            }
+            self.solved()
+        }
+
+        fn place(&mut self, mut row: Row) {
+            for r in &self.rows {
+                if let Some(k) = row.factor(r.unknown[0].0) {
+                    row.add(r, k);
+                }
+            }
+            let Some(&(sn, k)) = row.unknown.first() else {
+                // It tells nothing new.
+                return;
+            };
+            let k = inv(k);
+            row.unknown.iter_mut().for_each(|u| u.1 = mul(u.1, k));
+            let times = &products()[k as usize];
+            row.sum.iter_mut().for_each(|x| *x = times[*x as usize]);
+            for r in &mut self.rows {
+                if let Some(k) = r.factor(sn) {
+                    r.add(&row, k);
+                }
+            }
+            self.rows.push(row);
+        }
+
+        fn solved(&mut self) -> Vec<(u32, Vec<u8>)> {
+            let (done, rest): (Vec<Row>, Vec<Row>) =
+                self.rows.drain(..).partition(|r| r.unknown.len() == 1);
+            self.rows = rest;
+            let mut found = Vec::with_capacity(done.len());
+            for row in done {
+                let n = u16::from_le_bytes([row.sum[0], row.sum[1]]) as usize;
+                if n + 2 <= row.sum.len() {
+                    found.push((row.unknown[0].0, row.sum[2..2 + n].to_vec()));
+                }
+            }
+            found
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// Segments and repair packets as they would be sent, some of them lost: as soon as there
+        /// are as many repair packets as segments are missing in them, everything is there.
+        #[test]
+        fn a_run_of_segments_is_rebuilt() {
+            let mut x = 88172645463325252u64;
+            let mut next = move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 20) as usize
+            };
+            for round in 0..300 {
+                let base = if round % 3 == 0 { u32::MAX - 40 } else { next() as u32 };
+                let (cover, lost_of_100) = (1 + next() % 96, next() % 40);
+                let data: Vec<Vec<u8>> =
+                    (0..200).map(|_| (0..1 + next() % 90).map(|_| next() as u8).collect()).collect();
+                let mut seen: Vec<Option<Vec<u8>>> = vec![None; data.len()];
+                let (mut puzzle, mut number, mut equations) = (Puzzle::default(), 0u8, 0);
+                let note = |found: Vec<(u32, Vec<u8>)>, seen: &mut Vec<Option<Vec<u8>>>| {
+                    for (sn, d) in found {
+                        let i = sn.wrapping_sub(base) as usize;
+                        assert!(seen[i].is_none(), "found twice");
+                        assert_eq!(d, data[i], "round {round} segment {i}");
+                        seen[i] = Some(d);
+                    }
+                };
+                for i in 0..data.len() {
+                    // Now and then one that was missing is sent again.
+                    let again = (next() % 30 == 0).then(|| next() % (i + 1));
+                    let first = (next() % 100 >= lost_of_100).then_some(i);
+                    for i in first.into_iter().chain(again) {
+                        if seen[i].is_none() {
+                            seen[i] = Some(data[i].clone());
+                            note(puzzle.known(base.wrapping_add(i as u32), &data[i]), &mut seen);
+                        }
+                    }
+                    if next() % 3 == 0 {
+                        number = (number + 1) % 128;
+                        let from = (i + 1).saturating_sub(cover);
+                        let part = &data[from..=i];
+                        let len = part.iter().map(|d| d.len()).max().unwrap() + 2;
+                        let first = base.wrapping_add(from as u32);
+                        let packet = sum(number, first, part, len);
+                        if next() % 100 >= lost_of_100 && seen[from..=i].iter().any(|s| s.is_none()) {
+                            equations += 1;
+                            let found = puzzle.add(number, first, &seen[from..=i], &packet);
+                            note(found, &mut seen);
+                        }
+                    }
+                }
+                // Enough repair packets for everything at the end bring back whatever they cover.
+                let from = data.len() - cover;
+                let first = base.wrapping_add(from as u32);
+                for _ in 0..cover + 2 {
+                    number = (number + 1) % 128;
+                    let part = &data[from..];
+                    let len = part.iter().map(|d| d.len()).max().unwrap() + 2;
+                    if seen[from..].iter().any(|s| s.is_none()) {
+                        let packet = sum(number, first, part, len);
+                        note(puzzle.add(number, first, &seen[from..], &packet), &mut seen);
+                    }
+                }
+                assert!(seen[from..].iter().all(|s| s.is_some()), "round {round}: {equations} equations");
+            }
+        }
 
         #[test]
         fn any_loss_up_to_the_number_of_repair_packets_is_rebuilt() {
@@ -1486,11 +2206,29 @@ mod repair {
 
         #[test]
         fn more_loss_means_more_repair_packets() {
-            assert_eq!(how_many(1, 50, 0.02), 1);
-            assert!(how_many(12, 1178, 0.18) > how_many(12, 1178, 0.05));
-            assert!((1..=12).all(|n| how_many(n, 1178, 0.5) <= MOST));
+            assert_eq!(how_many(1, 50, 0.02, false), 1);
+            assert!(how_many(12, 1178, 0.18, false) > how_many(12, 1178, 0.05, false));
+            assert!((1..=12).all(|n| how_many(n, 1178, 0.5, true) <= MOST));
+            // A line that has lost nothing so far.
+            assert_eq!([1, 4, 12].map(|n| how_many(n, 1178, 0.005, true)), [1, 1, 2]);
         }
     }
+}
+
+/// A segment as KCP would have received it, from its data and the front part of a repair packet.
+fn kcp_segment(head: &[u8], sn: u32, data: &[u8]) -> BytesMut {
+    let mut d = BytesMut::with_capacity(HEADER_LEN + SEGMENT_HEADER_LEN + data.len());
+    d.extend_from_slice(&head[..HEADER_LEN]);
+    d[12] = FLAG_DATA | FLAG_ACK;
+    d.extend_from_slice(&head[..4]);
+    d.extend_from_slice(&[CMD_PUSH, 0]);
+    d.extend_from_slice(&head[20..22]);
+    d.extend_from_slice(&head[22..26]);
+    d.extend_from_slice(&sn.to_le_bytes());
+    d.extend_from_slice(&head[26..30]);
+    d.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    d.extend_from_slice(data);
+    d
 }
 
 struct Segment<'a> {
@@ -1621,8 +2359,17 @@ pub async fn open(net: Net, limits: Limits, call: bool, within: Duration) -> Res
 /// Holds what a stream needs until it is done with.
 async fn keep(endpoint: KcpEndpoint, id: ConnId, link: Link) {
     let mut let_go = None;
+    let (mut told_at, mut told) = (Instant::now(), 0);
     loop {
         sleep(Duration::from_millis(500)).await;
+        // Once a minute while there is something going on.
+        if told_at.elapsed() >= REPORT_TO_LOG {
+            let moved = link.moved();
+            if moved > told + REPORT_TO_LOG.as_secs() * 1000 {
+                log::info!("UDP with {}: {}", link.peer, link.describe());
+            }
+            (told_at, told) = (Instant::now(), moved);
+        }
         match endpoint.peer_silent_for(&id) {
             Some(silent) if silent < SILENCE => {}
             Some(silent) => {
@@ -1693,17 +2440,39 @@ impl Link {
         }
     }
 
-    /// One line for the log: the line as seen from this end.
+    /// How many bytes were sent, and about how many came in.
+    fn moved(&self) -> u64 {
+        let c = self.lock();
+        c.emitted + c.next_in as u64 * MSS
+    }
+
+    /// For the log: the line as seen from this end.
     pub fn describe(&self) -> String {
         let c = self.lock();
-        format!(
+        let out = c.told.map(|t| t.loss).or(c.told_loss).unwrap_or(c.loss);
+        // The server's status command reads this line up to "rebuilt".
+        let mut line = format!(
             "round trip {} ms, up to {:.0} kB/s, lost on the way out {:.0} %, in {:.0} %, {} rebuilt",
             c.rtt_min.map_or(0, |r| r.as_millis()),
             c.rate() / 1024.0,
-            c.told_loss.unwrap_or(c.loss) * 100.0,
+            out * 100.0,
             c.loss_in * 100.0,
             c.rebuilt
-        )
+        );
+        line += &format!(
+            "; more exactly {:.2} %, {:.2} %; waited for lost ones: here {} times, up to {} ms",
+            out * 100.0,
+            c.loss_in * 100.0,
+            c.waits,
+            c.longest.as_millis()
+        );
+        match c.told {
+            Some(told) => {
+                line += &format!(", there {} times; {:.2} repair packets each", told.waits, c.share())
+            }
+            None => line += "; an older version there",
+        }
+        line
     }
 
     /// The byte stream the program reads and writes.
@@ -1746,7 +2515,17 @@ impl Link {
             if let Some(w) = waker {
                 w.wake();
             }
-            let mut wake_at = copies.front().map(|c| c.0);
+            let (extras, tell, ask_at, extras_at) = {
+                let mut c = self.lock();
+                let mut extras = c.extras(now);
+                extras.extend(c.ask(now));
+                (extras, c.tell(), c.ask_at(), c.extras_at())
+            };
+            for mut datagram in extras {
+                datagram[13] = tell;
+                net.send(&datagram).await;
+            }
+            let mut wake_at = [copies.front().map(|c| c.0), ask_at, extras_at].into_iter().flatten().min();
             match step {
                 Step::Hand(chunk) => {
                     if let Some(w) = writer.as_mut() {
@@ -1804,15 +2583,12 @@ impl Link {
                     let kept = Bytes::copy_from_slice(&datagram);
                     let rebuilt = {
                         let mut c = self.lock();
-                        c.on_input(&kept, Instant::now());
+                        let now_in = Instant::now();
+                        c.on_input(&kept, now_in);
                         if kept[12] == FLAG_REPAIR {
-                            c.on_repair(kept.clone())
+                            c.on_repair(kept.clone(), now_in)
                         } else {
-                            let mut rebuilt = Vec::new();
-                            for s in segments(&kept).filter(|s| s.cmd == CMD_PUSH) {
-                                rebuilt.append(&mut c.rebuild(s.sn));
-                            }
-                            rebuilt
+                            c.solve(&kept, now_in)
                         }
                     };
                     let mut gone = kept[12] != FLAG_REPAIR && input.send(datagram.into()).await.is_err();
@@ -1947,6 +2723,7 @@ const RECEIVE_BUFFER: usize = 4 * 1024 * 1024;
 /// input and other small things.
 const LIMITS: Limits = Limits {
     extra: 64_000.0,
+    extra_part: 0.0,
     first_window: 48 * 1024,
     greet_twice: false,
 };

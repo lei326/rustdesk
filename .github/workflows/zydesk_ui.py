@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 改动脚本（版本 15）。
+"""ZyDesk 改动脚本（版本 17）。
 
 编译时由 my-windows-build.yml 调用，直接修改官方源码：
   1. 主色从蓝色改成青绿色
@@ -130,8 +130,8 @@
        调得比线路能传的还高时，每一张都多出来一点。排在后面的画面和鼠标都要等它们
      - 被控端随画面不断提问，控制端马上回答（旧版本的控制端也会）。回答比平时晚 80 毫秒
        以上，就先不取下一帧。从回答的间隔还能算出线路实际能传多少，压缩时不超过它，线路
-       空出来了再慢慢加上去。所以码率可以一直开高，线路窄的时候会自动降下来。只用于往返
-       60 毫秒以内的线路：再远，回答来得太晚，用不上
+       空出来了再慢慢加上去。所以码率可以一直开高，线路窄的时候会自动降下来。往返 60 毫秒
+       以上的线路从版本 16 起也用，见下面
      - 一张画面最多占用线路十分之一秒左右（至少 80 kB，比滑动时需要的多）。先到的那张会
        略糊一点，随后马上补清楚。Intel、NVIDIA、AMD 显卡在 res/zy_encoder.py 里改，处理器
        压缩的 VP9 在 vpxcodec.rs 里改。往返 5 毫秒以内（同一个局域网）不限制
@@ -142,6 +142,42 @@
      - 远程期间，让 Windows 的 Wi-Fi 不去搜索别的网络：搜索的时候收发会停 100 毫秒以上。
        断开以后恢复原样
      - 日志里 smooth: 开头的那一行，后面多了每张画面有多大（kB）、线路能传多少
+ 33. （版本 16）跨国远程更顺：
+     - 跨国线路丢包常常一连丢好几个。以前的“修复包”只管一小组数据包，连着丢就还原不了，要等
+       对方重发，一来一回四分之一秒，画面就停一下；丢得少于百分之二时干脆不发修复包，每丢
+       一个都要停。现在每个修复包都管最近 0.15 秒发出去的全部数据包，丢了的靠后面几帧带来的
+       修复包就能还原，多数在 20 到 50 毫秒以内。收的一方不断报告丢了多少、等了几次，发的一方
+       据此决定多发多少，线路满了就自动少发。国内的短线路也用，另外还会马上来要
+     - 要两端都是新版本才用新办法；经过服务器中转时，服务器程序也要换成版本 2
+       （zydesk_server.py）。有一端是旧版本，就还用原来的办法
+     - 远线路上码率也会自动跟着线路走：只要所有回答都晚了，就说明有数据在排队，这时每毫秒能
+       到多少就是线路能传多少，压缩时不超过它。以前码率调得比线路能传的还高时，延迟会到
+       两三秒。偶尔一个回答来晚，只是丢了包，不算
+     - 远线路上打开窗口、切换页面：第一张画面更小（线路 0.11 秒的量，30 到 80 kB），更快看到，
+       随后补清楚
+     - 日志里 UDP with 开头的一行，连着的时候每分钟记一次，后面多了等了几次丢失的数据包
+ 34. （版本 17）上下滑动页面时画面不糊、延迟不跳：
+     - 页面滑动时，用 H265 / H264 压缩往往认不出“只是移动了”，大半张画面要重新压缩，线路窄的
+       时候不是晚到，就是变糊。处理器压缩的 AV1 按屏幕内容来压缩，只传新露出来的那一条：同样的
+       滑动在模拟里测，数据量是一半到六分之一，还更清楚。所以编解码选“自动”时，改成优先用 AV1
+     - 要被控端的处理器够快：至少 4 个线程、内存大于 4 GB，第一次启动时还会实际测一次。远程时
+       压缩一张要 20 毫秒以上（按 60 帧算，线路窄时 30 毫秒），就自动改由显卡压缩；线路宽、又
+       一直在放视频时也是。画面停下来以后再换回 AV1
+     - 新文件 src/zy_sharp.rs：每张画面多清楚，一张一张地决定。先看这张里有多少是新的、有多少
+       只是上下移动了，算出它会有多大；来得及就用最清楚的一档，来不及才粗一点，线路一空出来就
+       从上到下补清楚。编码器自带的码率控制是给视频设计的，换一次画面要糊好几秒，滑动时也不均匀
+     - 拖着滚动条飞快翻页时，窄的线路用最粗的一档也传不过来，画面会越来越晚。这时新露出来的
+       部分先柔化再压缩，数据量是一半到四分之一，画面跟得上手；慢下来或者停下来，马上变清楚。
+       一下子换成内容特别多的页面时，第一张也这样
+     - 编码器为了快会走捷径：没变化的地方只要平均差得不多就跳过。先糊后清的画面因此会缺细线条，
+       偶尔还有一小块颜色不对，停下来也不会恢复。现在补清楚的时候让它每一处都看；画面停下
+       0.15 秒后，再拿它压缩出来的画面和屏幕对一遍，漏掉的地方单独补发（通常不到 1 kB）
+     - 传输的部分（src/zy_link.rs）：以前隔十来秒就停下来重新量一次往返时间，量的 0.2 秒里只用
+       一半的速度；停顿之后只有几张小画面时，还会以为线路变慢了，接着来的大画面就传得慢。延迟
+       因此偶尔跳高一两百毫秒。现在不会了。经过服务器中转时，服务器程序也要换成版本 3
+     - 被控端是新版本就有效果，控制端是旧版本也能连、也能看到
+     - 日志里 smooth: 开头的一行，用 AV1 时后面多了 step：实际用的一档和想要的一档，越小越清楚；
+       coarser 和 soft 是有百分之几的画面比想要的粗、带着柔化的部分；mended 是补发了几次漏掉的地方
 
 每一处都是“找到原文 -> 换成新文”。原文找不到、或者次数不对时，脚本会报错停下，
 不会编出改了一半的东西。它只改这次编译用的临时副本，不改仓库里的源码。
@@ -163,7 +199,7 @@ import os
 import re
 import sys
 
-UI_VERSION = "15"
+UI_VERSION = "17"
 
 ROOT = os.environ.get("ZY_ROOT", ".")
 
@@ -208,6 +244,7 @@ RS_SESSION = "src/ui_session_interface.rs"
 SC_DXGI = "libs/scrap/src/dxgi/mod.rs"
 SC_CODEC = "libs/scrap/src/common/codec.rs"
 SC_VPX = "libs/scrap/src/common/vpxcodec.rs"
+SC_AOM = "libs/scrap/src/common/aom.rs"
 RS_REFRESH = "src/server/video_service/static_refresh.rs"
 RS_CONN = "src/server/connection.rs"
 CONSTS = "flutter/lib/consts.dart"
@@ -5728,18 +5765,19 @@ patch(BUILD_PY, "编译前，先改好显卡编码器的库", r"""    if not ski
 """)
 
 
-# ---------------------------------------------------------------- 9k. 直连更顺，延迟不突然变高（版本 14、15）
+# ---------------------------------------------------------------- 9k. 直连更顺，延迟不突然变高，跨国更顺，滑动不糊（版本 14 到 17）
 #
 # 传输的部分在 src/zy_link.rs 和 src/zy_relay.rs 里；线路能传多少、一张画面可以多大、什么时候
-# 显示，在 src/zy_smooth.rs 的 Flow、Line 和 Play 里；显卡编码器的那一半在 res/zy_encoder.py 里。
-# 这里是把它们接到原来的代码上，再加上处理器压缩的 VP9。
+# 显示，在 src/zy_smooth.rs 的 Flow、Line 和 Play 里；AV1 的每张画面多清楚，在 src/zy_sharp.rs
+# 里；显卡编码器的那一半在 res/zy_encoder.py 里。这里是把它们接到原来的代码上，再加上处理器
+# 压缩的 VP9 和 AV1。
 
 patch(RS_QOS, "延迟不突然变高：每个控制端的线路能传多少（一）", r"""    record: bool,
     joined_at: Option<Instant>, // set by on_connection_open; the start-up guard's clock
 }
 """, r"""    record: bool,
     joined_at: Option<Instant>, // set by on_connection_open; the start-up guard's clock
-    line: Option<(f32, f32)>, // ZyDesk: see zy_line
+    line: crate::zy_smooth::Found, // ZyDesk: see zy_line
 }
 """)
 
@@ -5750,9 +5788,9 @@ patch(RS_QOS, "延迟不突然变高：每个控制端的线路能传多少（�
         self.users.iter().any(|u| u.1.record)
     }
 
-    // ZyDesk: what the connection of this viewer has found out about its line: how many bytes a
-    // millisecond it carries, and how many ms something had to wait. See `Flow` in zy_smooth.rs.
-    pub fn zy_line(&mut self, id: i32, line: Option<(f32, f32)>) {
+    // ZyDesk: what the connection of this viewer has found out about its line, see `Flow` in
+    // zy_smooth.rs.
+    pub fn zy_line(&mut self, id: i32, line: crate::zy_smooth::Found) {
         if let Some(user) = self.users.get_mut(&id) {
             user.line = line;
         }
@@ -5762,14 +5800,9 @@ patch(RS_QOS, "延迟不突然变高：每个控制端的线路能传多少（�
     // everyone is.
     pub fn zy_viewers(&self) -> crate::zy_smooth::Way {
         let far = self.users.values().map(|u| u.delay.rtt_calculator.get_rtt());
-        let lines = || self.users.values().filter_map(|u| u.line);
-        // Several screens at once share it.
-        let screens = self.displays.len().max(1) as f32;
-        crate::zy_smooth::Way {
-            far: far.reduce(|a, b| Some(a?.max(b?))).flatten(),
-            carries: lines().map(|l| l.0 / screens).reduce(f32::min),
-            late: lines().fold(0.0, |most, l| l.1.max(most)),
-        }
+        let far = far.reduce(|a, b| Some(a?.max(b?))).flatten();
+        let lines: Vec<_> = self.users.values().map(|u| u.line).collect();
+        crate::zy_smooth::Way::of(far, &lines, self.displays.len())
     }
 """)
 
@@ -5878,6 +5911,11 @@ patch(RS_REFRESH, "画面变清楚：可以更快（二）", r"""            sou
     pub(super) fn hurry(&mut self, every: Option<Duration>) {
         self.hurry = every;
     }
+
+    /// ZyDesk: whether the last picture can be sent once more.
+    pub(super) fn ready(&self) -> bool {
+        self.source.is_monitor() && self.source_ready
+    }
 """)
 
 patch(RS_REFRESH, "画面变清楚：可以更快（三）", r"""                    INITIAL_REPEAT_INTERVAL.max(spf)
@@ -5916,6 +5954,11 @@ patch(RS_VIDEO, "线路能传多少，就只压缩多少（一）", r"""    let 
 patch(RS_VIDEO, "线路能传多少，就只压缩多少（二）", r"""    let mut part = 1.0;
 """, r"""    let mut part = (1.0, 1.0);
     line.full(encoder.bitrate() as _);
+    // ZyDesk: for an encoder that leaves it to us how coarse each picture is, see zy_sharp.rs.
+    let by_hand = encoder.zy_by_hand() && vs.source.is_monitor();
+    let mut sharp = crate::zy_sharp::Sharp::new(quality);
+    let mut still: Option<Instant> = None;
+    let mut part_yuv = Vec::new();
 """)
 
 patch(RS_VIDEO, "线路能传多少，就只压缩多少（三）", r"""            new_part,
@@ -5932,6 +5975,7 @@ patch(RS_VIDEO, "整屏变化：记下每张画面有多大", r"""              
                     meter.picture(now, captured, encoded);
 """, r"""                    let encoded = Instant::now();
                     let bytes = crate::zy_smooth::noted();
+                    sharp.made(bytes);
                     line.picture(bytes, encoded);
                     share.picture(encoded);
                     meter.picture(now, captured, encoded);
@@ -5951,7 +5995,31 @@ patch(RS_VIDEO, "整屏变化：先到一张略糊的，线路有空就马上变
             }
 """, r"""                share.still(Instant::now());
                 static_refresh.hurry(line.sharpening().then(|| spf.mul_f32(0.9)));
-                if line.idle(Instant::now()) {
+                let rest = Instant::now();
+                let rested = rest.saturating_duration_since(*still.get_or_insert(rest));
+                let mut again = None;
+                if by_hand {
+                    if static_refresh.ready() && line.idle(rest) {
+                        let mut seen = ZySeen {
+                            encoder: &mut encoder,
+                            yuv: &yuv,
+                            part: &mut part_yuv,
+                        };
+                        again = sharp.again(line.room(rest), rested, &mut seen);
+                    }
+                    static_refresh.hurry(again.map(|_| Duration::ZERO));
+                    if let Some(step) = again {
+                        allow_err!(encoder.zy_coarse(step, sharp.mends()));
+                    }
+                }
+                // ZyDesk: nobody notices now when AV1 takes over again.
+                if matches!(codec_format, CodecFormat::H264 | CodecFormat::H265)
+                    && crate::zy_smooth::rested(rested)
+                {
+                    Encoder::set_av1_first(true);
+                    Encoder::update(scrap::codec::EncodingUpdate::Check);
+                }
+                if again.is_some() || line.idle(Instant::now()) {
                     static_refresh.try_encode(
                         &yuv,
                         spf,
@@ -5964,6 +6032,7 @@ patch(RS_VIDEO, "整屏变化：先到一张略糊的，线路有空就马上变
                 }
                 let bytes = crate::zy_smooth::noted();
                 if bytes > 0 {
+                    sharp.made(bytes);
                     line.again(bytes, Instant::now());
                     meter.size(bytes);
                 }
@@ -6033,10 +6102,11 @@ patch(RS_VIDEO, "线路能传多少，就只压缩多少（四）", r"""    new_
 patch(RS_VIDEO, "线路能传多少，就只压缩多少（五）", r"""                "{codec_format:?} {capture_width}x{capture_height}, {}, share {part:.2}",
                 zy_way(&c, &encoder_cfg)
             )
-""", r"""                "{codec_format:?} {capture_width}x{capture_height}, {}, share {:.2}, {}",
+""", r"""                "{codec_format:?} {capture_width}x{capture_height}, {}, share {:.2}, {}{}",
                 zy_way(&c, &encoder_cfg),
                 part.0,
-                line.describe()
+                line.describe(),
+                if by_hand { sharp.describe() } else { String::new() }
             )
 """)
 
@@ -6242,6 +6312,561 @@ patch(RS_SESSION, "延迟不突然变高：软件自己的提问不用刷新画�
             }
             handle_test_delay(t, peer).await;
         }
+""")
+
+patch(SC_AOM, "AV1：每张画面多清楚由程序决定", r"""pub struct AomEncoder {
+    ctx: aom_codec_ctx_t,
+    width: usize,
+    height: usize,
+    i444: bool,
+    yuvfmt: EncodeYuvFormat,
+}
+""", r"""pub struct AomEncoder {
+    ctx: aom_codec_ctx_t,
+    width: usize,
+    height: usize,
+    i444: bool,
+    yuvfmt: EncodeYuvFormat,
+    // ZyDesk: how coarse the pictures are, once that is decided picture by picture (zy_sharp.rs).
+    coarse: Option<u32>,
+}
+""")
+
+patch(SC_AOM, "AV1：最快的一档", r"""        } else {
+            10
+        }
+    }
+""", r"""        } else {
+            // ZyDesk: with 10 a page of smooth colors, like most wallpapers, takes four times as
+            // many bytes as with 11 when it appears. For everything else they are the same.
+            11
+        }
+    }
+""")
+
+patch(SC_AOM, "AV1：线程数", r"""        c.g_threads = codec_thread_num(64) as _;
+        c.g_timebase.num = 1;
+""", r"""        c.g_threads = crate::codec::zy_av1_threads() as _;
+        c.g_timebase.num = 1;
+""")
+
+patch(SC_AOM, "AV1：还原时的线程数", r"""            threads: codec_thread_num(64) as _,
+            w: 0,
+""", r"""            threads: crate::codec::zy_av1_threads() as _,
+            w: 0,
+""")
+
+patch(SC_AOM, "AV1：不再用的名字", r"""use crate::codec::{base_bitrate, codec_thread_num};
+""", r"""use crate::codec::base_bitrate;
+""")
+
+patch(SC_AOM, "AV1：新的编码器", r"""                    i444,
+                    yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                })
+            }
+            _ => Err(anyhow!("encoder type mismatch")),
+""", r"""                    i444,
+                    yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                    coarse: None,
+                })
+            }
+            _ => Err(anyhow!("encoder type mismatch")),
+""")
+
+patch(SC_AOM, "AV1：拿观众看到的画面和屏幕对比", r"""impl AomEncoder {
+    pub fn encode<'a>(&'a mut self, ms: i64, data: &[u8]""", r"""// ZyDesk: see `BAND` in src/zy_sharp.rs.
+const ZY_BAND: usize = 64;
+
+/// ZyDesk: the brightness or one of the two colors: what it has made of the last picture, which is
+/// what the viewer sees, and what is there.
+struct ZyPlane<'a> {
+    there: &'a [u8],
+    there_stride: usize,
+    yuv: &'a [u8],
+    start: usize,
+    stride: usize,
+    width: usize,
+    height: usize,
+    /// So many points of the screen are one of these, in each direction.
+    part: usize,
+}
+
+impl ZyPlane<'_> {
+    fn line(&self, y: usize) -> (&[u8], &[u8]) {
+        (
+            &self.there[y * self.there_stride..][..self.width],
+            &self.yuv[self.start + y * self.stride..][..self.width],
+        )
+    }
+
+    /// Which places of 8x8 points are off by more than so many steps on average: what is only coarse
+    /// is as often too bright as too dark.
+    fn off(&self, limit: f32) -> Vec<bool> {
+        let across = self.width.div_ceil(8);
+        let mut places = Vec::with_capacity(across * self.height.div_ceil(8));
+        let mut off = vec![0i32; across];
+        for top in (0..self.height).step_by(8) {
+            off.fill(0);
+            for y in top..(top + 8).min(self.height) {
+                let (there, here) = self.line(y);
+                for ((off, a), b) in off.iter_mut().zip(there.chunks(8)).zip(here.chunks(8)) {
+                    *off += a.iter().zip(b).map(|(a, b)| *a as i32 - *b as i32).sum::<i32>();
+                }
+            }
+            places.extend(off.iter().map(|off| off.abs() as f32 > limit * 64.0));
+        }
+        places
+    }
+}
+
+impl AomEncoder {
+    fn zy_planes<'a>(&'a mut self, yuv: &'a [u8]) -> Option<Vec<ZyPlane<'a>>> {
+        let made = unsafe { aom_codec_get_preview_frame(&mut self.ctx).as_ref()? };
+        if made.bit_depth != 8
+            || made.fmt as u32 & AOM_IMG_FMT_HIGHBITDEPTH != 0
+            || (made.d_w as usize, made.d_h as usize) != (self.width, self.height)
+        {
+            return None;
+        }
+        let starts = [0, self.yuvfmt.u, self.yuvfmt.v];
+        let mut planes = vec![];
+        for (i, start) in starts.iter().copied().enumerate() {
+            let part = if i == 0 || self.i444 { 1 } else { 2 };
+            let (width, height) = (self.width.div_ceil(part), self.height.div_ceil(part));
+            let (there_stride, stride) = (made.stride[i] as usize, self.yuvfmt.stride[i]);
+            if made.planes[i].is_null() || yuv.len() < start + stride * height {
+                return None;
+            }
+            let bytes = there_stride * (height - 1) + width;
+            planes.push(ZyPlane {
+                there: unsafe { std::slice::from_raw_parts(made.planes[i], bytes) },
+                there_stride,
+                yuv,
+                start,
+                stride,
+                width,
+                height,
+                part,
+            });
+        }
+        Some(planes)
+    }
+}
+
+impl AomEncoder {
+    pub fn encode<'a>(&'a mut self, ms: i64, data: &[u8]""")
+
+patch(SC_AOM, "AV1：改码率", r"""        let mut c = unsafe { *self.ctx.config.enc.to_owned() };
+        let (q_min, q_max) = Self::calc_q_values(ratio);
+        c.rc_min_quantizer = q_min;
+        c.rc_max_quantizer = q_max;
+        c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio);
+        call_aom!(aom_codec_enc_config_set(&mut self.ctx, &c));
+        Ok(())
+    }
+""", r"""        let mut c = unsafe { *self.ctx.config.enc.to_owned() };
+        let (q_min, q_max) = Self::calc_q_values(ratio);
+        c.rc_min_quantizer = self.coarse.unwrap_or(q_min);
+        c.rc_max_quantizer = self.coarse.unwrap_or(q_max);
+        c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio);
+        call_aom!(aom_codec_enc_config_set(&mut self.ctx, &c));
+        Ok(())
+    }
+
+    fn zy_by_hand(&self) -> bool {
+        true
+    }
+
+    fn zy_coarse(&mut self, step: u32, mend: bool) -> ResultType<()> {
+        if mend {
+            // It passes over every block of 64x64 points where nothing has changed and that is only a
+            // little off on average. A map in which every place matters makes it look closely, for
+            // one picture.
+            let (rows, cols) = (self.height.div_ceil(16), self.width.div_ceil(16));
+            let mut places = vec![1u8; rows * cols];
+            let mut map = aom_active_map {
+                active_map: places.as_mut_ptr(),
+                rows: rows as _,
+                cols: cols as _,
+            };
+            call_aom_allow_err!(aom_codec_control(
+                &mut self.ctx,
+                aome_enc_control_id::AOME_SET_ACTIVEMAP as i32,
+                &mut map as *mut aom_active_map
+            ));
+        }
+        if self.coarse == Some(step) {
+            return Ok(());
+        }
+        if self.coarse.is_none() {
+            // It makes parts of the picture finer than it is told, a few at a time. That is not
+            // needed any more, and every picture of a screen that rests costs something because of it.
+            call_aom_allow_err!(aom_codec_control(
+                &mut self.ctx,
+                aome_enc_control_id::AV1E_SET_AQ_MODE as i32,
+                0
+            ));
+        }
+        let mut c = unsafe { *self.ctx.config.enc.to_owned() };
+        c.rc_min_quantizer = step;
+        c.rc_max_quantizer = step;
+        call_aom!(aom_codec_enc_config_set(&mut self.ctx, &c));
+        self.coarse = Some(step);
+        Ok(())
+    }
+
+    fn zy_need(&mut self, yuv: &[u8], natural: f32) -> Vec<f32> {
+        let Some(planes) = self.zy_planes(yuv) else {
+            return vec![];
+        };
+        // How much there is to do shows in the brightness, the color takes little.
+        let light = &planes[0];
+        let across = light.width.div_ceil(8);
+        let mut bands = vec![];
+        let mut off = vec![0u32; across];
+        for band in (0..light.height).step_by(ZY_BAND) {
+            let mut need = 0.0;
+            for top in (band..(band + ZY_BAND).min(light.height)).step_by(8) {
+                off.fill(0);
+                for y in top..(top + 8).min(light.height) {
+                    let (there, here) = light.line(y);
+                    for ((off, a), b) in off.iter_mut().zip(there.chunks(8)).zip(here.chunks(8)) {
+                        *off += a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as u32).sum::<u32>();
+                    }
+                }
+                for more in off.iter().map(|off| *off as f32 / 64.0 - natural) {
+                    need += (1.0 + more.max(0.0) / 4.0).log2();
+                }
+            }
+            bands.push(need);
+        }
+        bands
+    }
+
+    fn zy_bands(&mut self, yuv: &[u8], bands: &[bool], part: &mut Vec<u8>) {
+        part.clear();
+        part.extend_from_slice(yuv);
+        let Some(planes) = self.zy_planes(yuv).filter(|_| !bands.is_empty()) else {
+            return;
+        };
+        for plane in &planes {
+            for y in 0..plane.height {
+                if bands.get(y * plane.part / ZY_BAND) != Some(&true) {
+                    let at = plane.start + y * plane.stride;
+                    part[at..at + plane.width].copy_from_slice(plane.line(y).0);
+                }
+            }
+        }
+    }
+
+    fn zy_left_out(&mut self, yuv: &[u8], limit: f32, part: &mut Vec<u8>) -> usize {
+        let Some(planes) = self.zy_planes(yuv) else {
+            return 0;
+        };
+        // The color can be off by more without that anybody sees it.
+        let limit = |plane: &ZyPlane| if plane.start == 0 { limit } else { limit * 1.25 };
+        let off: Vec<_> = planes.iter().map(|plane| plane.off(limit(plane))).collect();
+        let places = off.iter().flatten().filter(|off| **off).count();
+        if places == 0 {
+            return 0;
+        }
+        part.clear();
+        part.extend_from_slice(yuv);
+        for (plane, off) in planes.iter().zip(&off) {
+            for y in 0..plane.height {
+                let row = &off[y / 8 * plane.width.div_ceil(8)..];
+                let here = &mut part[plane.start + y * plane.stride..][..plane.width];
+                let there = plane.line(y).0.chunks(8);
+                for ((here, there), off) in here.chunks_mut(8).zip(there).zip(row) {
+                    if !off {
+                        here.copy_from_slice(there);
+                    } else if plane.start == 0 {
+                        // Two areas of one color that change places are nothing new for it, if one
+                        // gets as much brighter as the other one gets darker. One step brighter:
+                        // nobody sees that, but now it is something new.
+                        here.iter_mut().for_each(|point| *point = point.saturating_add(1));
+                    }
+                }
+            }
+        }
+        places
+    }
+""")
+
+patch(SC_CODEC, "编码器：画面多清楚由程序决定", r"""    fn is_hardware(&self) -> bool;
+
+    fn disable(&self);
+}
+""", r"""    fn is_hardware(&self) -> bool;
+
+    fn disable(&self);
+
+    /// ZyDesk: whether it leaves it to us how coarse each picture is, see src/zy_sharp.rs.
+    fn zy_by_hand(&self) -> bool {
+        false
+    }
+
+    /// ZyDesk: how coarse the next pictures are to be, from 0 to 63. `mend`: the next one is also to
+    /// make up for what those before have lost.
+    fn zy_coarse(&mut self, _step: u32, _mend: bool) -> ResultType<()> {
+        Ok(())
+    }
+
+    // ZyDesk: for `Seen` in src/zy_sharp.rs. `yuv` is what is there, `part` the picture that is
+    // prepared.
+    fn zy_need(&mut self, _yuv: &[u8], _natural: f32) -> Vec<f32> {
+        vec![]
+    }
+
+    fn zy_bands(&mut self, _yuv: &[u8], _bands: &[bool], _part: &mut Vec<u8>) {}
+
+    fn zy_left_out(&mut self, _yuv: &[u8], _limit: f32, _part: &mut Vec<u8>) -> usize {
+        0
+    }
+}
+""")
+
+patch(SC_CODEC, "AV1：线程数怎么定", r"""fn disable_av1() -> bool {
+""", r"""/// ZyDesk: whether AV1 is worth trying. How quick it really is shows as soon as it is used.
+fn zy_strong_processor() -> bool {
+    lazy_static::lazy_static! {
+        static ref STRONG: bool = {
+            let mut system = System::new();
+            system.refresh_memory();
+            num_cpus::get() >= 4 && system.total_memory() > 4 * 1024 * 1024 * 1024
+        };
+    }
+    *STRONG
+}
+
+/// ZyDesk: how many threads AV1 gets. More than four gain next to nothing for one screen. The usual
+/// rule gives a computer with little free memory a single one, but these take next to none.
+pub fn zy_av1_threads() -> usize {
+    codec_thread_num(4).max(num_cpus::get() / 2).clamp(1, 4)
+}
+
+fn disable_av1() -> bool {
+""")
+
+patch(SC_CODEC, "AV1 排在显卡前面（一）", r"""static H265_SLOW: AtomicBool = AtomicBool::new(false);
+""", r"""static H265_SLOW: AtomicBool = AtomicBool::new(false);
+// ZyDesk: AV1 on the processor comes before what the graphics chip has, see src/zy_sharp.rs.
+static AV1_FIRST: AtomicBool = AtomicBool::new(true);
+// ZyDesk: whether it is quick enough here, tried once. Earlier versions kept that under another name,
+// but there it was slower.
+const ZY_AV1_TEST: &str = "zy-av1-test";
+""")
+
+patch(SC_CODEC, "AV1：测速结果记在自己的名字下", r"""        let av1_test = Config::get_option(base::config::keys::OPTION_AV1_TEST) != "N";
+""", r"""        let av1_test = Config::get_option(ZY_AV1_TEST) != "N";
+""")
+
+patch(SC_CODEC, "AV1：测速结果记在自己的名字下（二）", r"""    use base::config::keys::OPTION_AV1_TEST;
+    use hbb_common::rand::Rng;
+    use std::{sync::Once, time::Duration};
+
+    if disable_av1() || !Config::get_option(OPTION_AV1_TEST).is_empty() {
+""", r"""    use hbb_common::rand::Rng;
+    use std::{sync::Once, time::Duration};
+
+    if disable_av1() || !Config::get_option(ZY_AV1_TEST).is_empty() {
+""")
+
+patch(SC_CODEC, "AV1：测速时电脑正忙也不误判", r"""            let non_key_frame_time = non_key_frame_time_sum / (frame_count - 1);
+""", r"""            log::info!("av1: {:?} on average", non_key_frame_time_sum / (frame_count - 1));
+            // ZyDesk: right after the computer has started it is busy with other things.
+            let non_key_frame_time = quickest;
+""")
+
+patch(SC_CODEC, "AV1：测速时电脑正忙也不误判（二）", r"""            let mut non_key_frame_time_sum = Duration::ZERO;
+""", r"""            let mut non_key_frame_time_sum = Duration::ZERO;
+            let mut quickest = Duration::MAX;
+""")
+
+patch(SC_CODEC, "AV1：测速时电脑正忙也不误判（三）", r"""                    non_key_frame_time_sum += start.elapsed();
+""", r"""                    non_key_frame_time_sum += start.elapsed();
+                    quickest = quickest.min(start.elapsed());
+""")
+
+patch(SC_CODEC, "AV1：测速时电脑正忙也不误判（四）", r"""            key_frame_time < Duration::from_millis(90)
+                && non_key_frame_time < Duration::from_millis(30)
+""", r"""            // ZyDesk: if one of the others is that quick, it was busy during the first one.
+            (key_frame_time < Duration::from_millis(90)
+                || non_key_frame_time < Duration::from_millis(15))
+                && non_key_frame_time < Duration::from_millis(30)
+""")
+
+patch(SC_CODEC, "AV1：测速结果记在自己的名字下（三）", r"""            Config::set_option(
+                OPTION_AV1_TEST.to_string(),
+""", r"""            Config::set_option(
+                ZY_AV1_TEST.to_string(),
+""")
+
+patch(SC_CODEC, "AV1：测速一次不过，过两分钟再测一次", r"""        std::thread::spawn(move || {
+            let v = f();
+            Config::set_option(
+                ZY_AV1_TEST.to_string(),
+""", r"""        std::thread::spawn(move || {
+            // ZyDesk: once more after a while before it counts as too slow for good.
+            let v = f() || {
+                std::thread::sleep(Duration::from_secs(120));
+                f()
+            };
+            Config::set_option(
+                ZY_AV1_TEST.to_string(),
+""")
+
+patch(SC_CODEC, "AV1 排在显卡前面（二）", r"""            auto_codec = CodecFormat::H265;
+        }
+""", r"""            auto_codec = CodecFormat::H265;
+        }
+        // ZyDesk: windows and text take a fraction of the data with it.
+        if av1_useable && av1_test && AV1_FIRST.load(Ordering::Relaxed) && zy_strong_processor() {
+            auto_codec = CodecFormat::AV1;
+        }
+""")
+
+patch(SC_CODEC, "AV1 排在显卡前面（三）", r"""    pub fn set_h265_slow(slow: bool) {
+        H265_SLOW.store(slow, Ordering::Relaxed);
+    }
+""", r"""    pub fn set_h265_slow(slow: bool) {
+        H265_SLOW.store(slow, Ordering::Relaxed);
+    }
+
+    /// ZyDesk: whether there is a graphics chip that can take over.
+    pub fn has_chip() -> bool {
+        Self::usable_encoding().map_or(false, |usable| usable.h264 || usable.h265)
+    }
+
+    /// ZyDesk: whether AV1 is to be preferred over H265 and H264, see `Turn` in src/zy_smooth.rs.
+    pub fn set_av1_first(first: bool) {
+        AV1_FIRST.store(first, Ordering::Relaxed);
+    }
+""")
+
+patch(RS_VIDEO, "AV1：每张画面多清楚由程序决定（一）", r"""                    let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    static_refresh.on_frame(&frame);
+""", r"""                    let mut frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    static_refresh.on_frame(&frame);
+                    let quiet = still.take().map_or(Duration::ZERO, |since| {
+                        captured.saturating_duration_since(since)
+                    });
+                    if let (true, EncodeInput::YUV(yuv)) = (by_hand, &frame) {
+                        let fmt = encoder.yuvfmt();
+                        sharp.quality(quality);
+                        sharp.rested(quiet);
+                        let step = sharp.next(
+                            yuv,
+                            fmt.stride[0],
+                            capture_width,
+                            capture_height,
+                            line.room(captured),
+                            captured,
+                        );
+                        allow_err!(encoder.zy_coarse(step, sharp.mends()));
+                        if sharp.soft() {
+                            let starts = [0, fmt.u, fmt.v];
+                            let planes = [0, 1, 2].map(|i| (starts[i], fmt.stride[i]));
+                            let part = if fmt.pixfmt == scrap::Pixfmt::I444 { 1 } else { 2 };
+                            sharp.soften(yuv, planes, part, &mut part_yuv);
+                            frame = EncodeInput::YUV(&part_yuv);
+                        }
+                    }
+""")
+
+patch(RS_VIDEO, "AV1：处理器跟不上时换显卡", r"""                                Encoder::set_h265_slow(slow);
+                                Encoder::update(scrap::codec::EncodingUpdate::Check);
+                            }
+                        }
+                    }
+""", r"""                                Encoder::set_h265_slow(slow);
+                                Encoder::update(scrap::codec::EncodingUpdate::Check);
+                            }
+                        }
+                    } else if codec_format == CodecFormat::AV1 {
+                        if sharp.soft() {
+                            meter.unusual();
+                        }
+                        if let Some(work) = meter.usual_work() {
+                            let wanted = VIDEO_QOS.lock().unwrap().fps();
+                            if Encoder::has_chip()
+                                && crate::zy_smooth::too_slow(wanted, work, line.narrow())
+                            {
+                                Encoder::set_av1_first(false);
+                                Encoder::update(scrap::codec::EncodingUpdate::Check);
+                            }
+                        }
+                        if sharp.filming(Duration::from_secs(3), encoded)
+                            && !line.narrow()
+                            && Encoder::has_chip()
+                        {
+                            crate::zy_smooth::film();
+                            Encoder::set_av1_first(false);
+                            Encoder::update(scrap::codec::EncodingUpdate::Check);
+                        }
+                    }
+""")
+
+patch(RS_VIDEO, "AV1：停下来以后分段补清楚（一）", r"""                    static_refresh.try_encode(
+                        &yuv,
+""", r"""                    static_refresh.try_encode(
+                        if again.is_some() { &part_yuv } else { &yuv },
+""")
+
+patch(RS_VIDEO, "AV1：停下来以后分段补清楚（二）", r"""// ZyDesk: for the log: how the picture is taken and compressed.
+""", r"""/// ZyDesk: what the viewer has on the screen, compared with what is there, see zy_sharp.rs.
+struct ZySeen<'a> {
+    encoder: &'a mut Encoder,
+    yuv: &'a [u8],
+    part: &'a mut Vec<u8>,
+}
+
+impl crate::zy_sharp::Seen for ZySeen<'_> {
+    fn need(&mut self, natural: f32) -> Vec<f32> {
+        self.encoder.zy_need(self.yuv, natural)
+    }
+
+    fn bands(&mut self, bands: &[bool]) {
+        self.encoder.zy_bands(self.yuv, bands, self.part)
+    }
+
+    fn left_out(&mut self, limit: f32) -> usize {
+        self.encoder.zy_left_out(self.yuv, limit, self.part)
+    }
+}
+
+// ZyDesk: for the log: how the picture is taken and compressed.
+""")
+
+patch(RS_REFRESH, "AV1：停下来以后也变清楚（一）", r"""            || self.codec_format == CodecFormat::AV1
+            || !self.source_ready
+""", r"""            // ZyDesk: with AV1 only what had to be coarse, see zy_sharp.rs.
+            || (self.codec_format == CodecFormat::AV1 && self.hurry.is_none())
+            || !self.source_ready
+""")
+
+patch(RS_REFRESH, "AV1：停下来以后也变清楚（二）", r"""            || self.repeat_output_counter >= self.repeat_output_limit
+""", r"""            || (self.repeat_output_counter >= self.repeat_output_limit
+                && self.codec_format != CodecFormat::AV1)
+""")
+
+patch(RS_CLIENT, "控制端：AV1 也用 60 帧", r"""/// ZyDesk: pictures a second, unless the user has chosen another number: the first where the
+/// remote computer's graphics chip compresses them (H264, H265), the second where its processor
+/// has to.
+""", r"""/// ZyDesk: pictures a second, unless the user has chosen another number: the first where the
+/// remote computer's graphics chip compresses them (H264, H265) or its processor is quick enough
+/// for AV1, the second where it has to do with something else.
+""")
+
+patch(RS_LOOP, "控制端：AV1 的帧率上限", r"""            CodecFormat::H264 | CodecFormat::H265 => client::ZY_FPS.0,
+""", r"""            CodecFormat::H264 | CodecFormat::H265 | CodecFormat::AV1 => client::ZY_FPS.0,
+""")
+
+patch(RS_LIB, "新文件：画面有多清楚", r"""mod zy_relay;
+mod zy_smooth;
+""", r"""mod zy_relay;
+mod zy_sharp;
+mod zy_smooth;
 """)
 
 
@@ -6601,15 +7226,16 @@ NEW_FILES = {
 //!   line is filled but not flooded and the program is held back before seconds of pictures pile up;
 //! - a packet counts as lost once packets sent clearly later have arrived, not after a fixed wait,
 //!   so that a line that merely became slower is not loaded with everything twice;
-//! - while the line loses packets and has room, every small group of packets is followed by a few
-//!   repair packets, from which the other end rebuilds what was lost without another round trip;
-//! - on a short line one lost packet is the difference between a picture that moves evenly and one
-//!   that stops for a moment. There the repair packets always come along, and the other end asks at
-//!   once for what is missing all the same.
+//! - repair packets come along with the data, from which the other end rebuilds what was lost
+//!   without another round trip. Each of them covers everything sent lately: lines between
+//!   continents lose several packets in a row, and then those that come with the next pictures still
+//!   help. How many are sent follows from what the other end reports and from the room on the line;
+//! - on a short line the other end asks at once for what is missing all the same.
 //!
 //! On the wire this is plain KCP: the other end may be a version without this file. That one gets
-//! plain second copies instead of repair packets, which it would not know. A version of this file
-//! that cannot answer the question for missing packets takes no notice of it.
+//! plain second copies instead of repair packets, which it would not know. The first versions of
+//! this file know only repair packets for small groups of packets, and get those; they take no
+//! notice of anything newer, and send no reports, by which they are recognized.
 //!
 //! The client and the server program each use their own part of this file.
 #![allow(dead_code)]
@@ -6701,10 +7327,31 @@ const MAX_GROUP: usize = 12;
 const REPAIR_HEAD_LEN: usize = 16;
 /// Segments remembered to rebuild others of their group from.
 const REMEMBERED: u32 = 128;
+/// Not a number of segments, but other kinds of the same packet: a report on what came in, and a
+/// repair packet that covers what was sent within `SPAN`, up to `MOST_COVERED` segments; how many
+/// there are stands in front of its data.
+const REPORT: u8 = 254;
+const COVERS: u8 = 255;
+const SPAN: Duration = Duration::from_millis(150);
+const MOST_COVERED: u32 = 96;
+/// While nothing new is sent, some more follow this long after the last segment.
+const LATER: [Duration; 3] =
+    [Duration::from_millis(20), Duration::from_millis(45), Duration::from_millis(80)];
+/// As long as less than this is lost, one for this time is enough, and on a short line for this.
+const CLEAN: f64 = 0.001;
+const SELDOM: Duration = Duration::from_millis(12);
+const SELDOM_SHORT: Duration = Duration::from_millis(100);
+/// How often the other end is told how it goes, and what counts as a long wait for a lost segment.
+const REPORT_EVERY: Duration = Duration::from_millis(200);
+const LONG_WAIT: Duration = Duration::from_millis(30);
+/// Every so often there may be a few more repair packets on a line that is not full.
+const ROOM_EVERY: Duration = Duration::from_millis(500);
 const RTT_MIN_AGE: Duration = Duration::from_secs(10);
+const RTT_NEAR: Duration = Duration::from_millis(8);
 /// Every other second both ends ask each other for a sign of life. This much silence means that
 /// the other end, or the way to it, is gone.
 const SILENCE: Duration = Duration::from_secs(10);
+const REPORT_TO_LOG: Duration = Duration::from_secs(60);
 /// How long a stream that was let go may take to deliver what was written to it.
 const LINGER: Duration = Duration::from_secs(5);
 
@@ -6712,6 +7359,8 @@ const LINGER: Duration = Duration::from_secs(5);
 pub struct Limits {
     /// Bytes per second that repair packets and second copies may use.
     pub extra: f64,
+    /// And this part of the data besides.
+    pub extra_part: f64,
     /// Bytes that may be on the way before anything is known about the line.
     pub first_window: u64,
     /// Send the packets that open the connection twice.
@@ -6721,6 +7370,7 @@ pub struct Limits {
 /// For a computer that controls or is controlled: its line is its own.
 pub const CLIENT: Limits = Limits {
     extra: 250_000.0,
+    extra_part: 0.5,
     first_window: 112 * 1024,
     greet_twice: true,
 };
@@ -6851,9 +7501,50 @@ struct Control {
     repairs: VecDeque<Repairs>,
     rebuilt: u64,
 
+    // Repair packets that cover everything sent lately, on the way out.
+    /// The last report from the other end, which thereby says that it knows them.
+    told: Option<Report>,
+    /// So many times the usual number of them, and when that was changed last.
+    care: f64,
+    care_at: Instant,
+    /// The most that do not fill the line, when that was changed last, and when it was full.
+    room: f64,
+    room_at: Instant,
+    full_at: Option<Instant>,
+    /// How many are due, segments that have none yet, when the last one was sent, and how many
+    /// times some more have followed since the last segment.
+    due: f64,
+    bare: u32,
+    covered_at: Instant,
+    later: usize,
+    number: u8,
+    /// When segments were sent for the first time: number of the first one at that moment.
+    history: VecDeque<(Instant, u32)>,
+    // And on the way in.
+    puzzle: repair::Puzzle,
+    /// The front part of the latest one.
+    repair_head: Bytes,
+    /// What has not come in yet although something later has, and since when.
+    gaps: HashMap<u32, Instant>,
+    /// How often something had to wait long for a lost segment, and when that was the last time.
+    waits: u16,
+    waited_at: Instant,
+    longest: Duration,
+    /// When to report next, as soon as there is something to report.
+    report_at: Instant,
+    news: bool,
+
     extra_budget: f64,
     extra_budget_at: Instant,
     limits: Limits,
+}
+
+/// What one end tells the other about the segments that come in.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Report {
+    /// The part of them that is lost on the way.
+    loss: f64,
+    waits: u16,
 }
 
 /// Repair packets that wait for enough of their group to arrive.
@@ -6938,6 +7629,26 @@ impl Control {
             remembered: HashMap::new(),
             repairs: VecDeque::new(),
             rebuilt: 0,
+            told: None,
+            care: 2.0,
+            care_at: now,
+            room: 0.4,
+            room_at: now,
+            full_at: None,
+            due: 0.0,
+            bare: 0,
+            covered_at: now,
+            later: LATER.len(),
+            number: 0,
+            history: VecDeque::new(),
+            puzzle: Default::default(),
+            repair_head: Bytes::new(),
+            gaps: HashMap::new(),
+            waits: 0,
+            waited_at: now,
+            longest: Duration::ZERO,
+            report_at: now,
+            news: false,
             extra_budget: EXTRA_BURST,
             extra_budget_at: now,
             limits,
@@ -6948,17 +7659,39 @@ impl Control {
         self.rates.front().map_or(0.0, |r| r.1)
     }
 
+    /// Whether what is sent now tells nothing about how much the line carries: there was nothing more
+    /// to send, or this is the first after a pause. Small pictures with pauses in between would make a
+    /// quick line look slow, and the next big one would be sent as slowly as that.
+    fn app_limited(&self) -> bool {
+        self.app_limited_until > 0 && self.delivered <= self.app_limited_until
+    }
+
     fn short(&self) -> bool {
         self.rtt_min.map_or(false, |rtt| rtt < SHORT)
     }
 
-    /// Whether the repair packets always come along: on a short line, until it turns out that they
-    /// fill it. That is tried again after a while, each time a longer one.
+    /// Whether the repair packets come along until it turns out that they fill the line. For an
+    /// older version at the other end that is tried again after a while, each time a longer one.
     fn see_whether_easy(&mut self, now: Instant) {
         let quickest = self.lately.1.min(self.lately.2);
-        if !self.short() {
-            self.easy = false;
-        } else if quickest <= self.rtt_min.unwrap_or_default() + NOISE {
+        let rtt = self.rtt_min.unwrap_or_default();
+        let full = quickest > rtt + NOISE.max(rtt / 12);
+        if self.told.is_some() {
+            // Their number can be chosen, so it goes down as soon as the round trip gets longer,
+            // and up again little by little. What was changed shows a round trip later.
+            let since = now.saturating_duration_since(self.room_at);
+            if full && since > self.srtt.unwrap_or_default() + LATELY {
+                self.room = (self.share() * 0.5).max(0.05);
+                self.room_at = now;
+                self.full_at = Some(now);
+            } else if !full && since > ROOM_EVERY {
+                let lately_full =
+                    self.full_at.map_or(false, |at| now.saturating_duration_since(at) < MOST_WAIT);
+                self.room = (self.room * 1.25).min(if lately_full { 0.5 } else { 1.5 });
+                self.room_at = now;
+            }
+        }
+        if !full {
             self.full_since = None;
             self.easy = self.easy || now >= self.easy_again;
         } else {
@@ -7053,10 +7786,10 @@ impl Control {
             Some(srtt) => srtt + (self.rttvar * 4).max(Duration::from_millis(20)) + REORDER,
             None => Duration::from_millis(600),
         };
-        // Twice in quick succession, then less and less often. A radio link that was interrupted for
-        // half a second must not stay silent for the same time again afterwards.
+        // A line that was interrupted for half a second must not stay silent for the same time
+        // again afterwards, so this goes on at the same pace.
         let next = wait * (1 << self.tail_probes.saturating_sub(1).min(4));
-        Some(self.last_sent_at + if self.short() { next.min(wait.max(TRY_AGAIN)) } else { next })
+        Some(self.last_sent_at + next.min(wait.max(TRY_AGAIN)))
     }
 
     /// What to do now, or when to ask again.
@@ -7149,15 +7882,14 @@ impl Control {
     }
 
     /// Whether the line can take `n` bytes beyond what is needed: only one that loses packets, or an
-    /// easy one, and only if it is far from full.
+    /// easy one, and only if it is far from full. `share` sees to that by itself.
     fn spare(&mut self, n: usize, now: Instant) -> bool {
         let since = now.saturating_duration_since(self.extra_budget_at).as_secs_f64();
         self.extra_budget_at = now;
         self.extra_budget = (self.extra_budget + since * self.limits.extra).min(EXTRA_BURST);
-        if !(self.lossy || self.easy)
-            || self.pipe() > self.window() * 3 / 4
-            || self.extra_budget < n as f64
-        {
+        let room = self.told.is_some()
+            || (self.lossy || self.easy) && self.pipe() <= self.window() * 3 / 4;
+        if !room || self.extra_budget < n as f64 {
             return false;
         }
         self.extra_budget -= n as f64;
@@ -7169,6 +7901,18 @@ impl Control {
     fn repair_packets(&mut self, now: Instant) -> Vec<BytesMut> {
         let count = self.next_sn.wrapping_sub(self.group_from) as usize;
         let more = !self.queue.is_empty() || self.handed > self.emitted;
+        if self.told.is_some() {
+            self.group_from = self.next_sn;
+            // At least one behind every picture, so that a single loss is made good at once.
+            let clean = self.told.map_or(false, |t| t.loss < CLEAN);
+            let seldom = if self.short() { SELDOM_SHORT } else { SELDOM };
+            let one = self.bare > 0
+                && !more
+                && !(clean && now.saturating_duration_since(self.covered_at) < seldom);
+            let n = (self.due as usize).max(one as usize);
+            self.due = (self.due - n as f64).max(0.0);
+            return self.cover(n, now);
+        }
         if count == 0 || count < MAX_GROUP && more {
             return Vec::new();
         }
@@ -7208,6 +7952,133 @@ impl Control {
         packets
     }
 
+    /// How many repair packets a segment gets.
+    fn share(&self) -> f64 {
+        let loss = self.told.map_or(0.0, |t| t.loss);
+        let usual = if loss >= CLEAN {
+            0.12 + 2.5 * loss
+        } else if self.short() {
+            // A lost packet is sent again before anyone notices.
+            0.03
+        } else {
+            0.08
+        };
+        (usual * self.care).min(self.room)
+    }
+
+    /// `n` repair packets, each of which covers everything sent lately.
+    fn cover(&mut self, n: usize, now: Instant) -> Vec<BytesMut> {
+        while self.history.front().map_or(false, |h| now.saturating_duration_since(h.0) > SPAN) {
+            self.history.pop_front();
+        }
+        let Some(&(_, oldest)) = self.history.front().filter(|_| n > 0) else {
+            return Vec::new();
+        };
+        let many = self.next_sn.wrapping_sub(oldest).min(MOST_COVERED).min(self.sent.len() as u32);
+        let mut from = self.sent.len() - many as usize;
+        // KCP has numbered it but it never got here, so its data is not known.
+        if let Some(i) = self.sent.range(from..).rposition(|s| s.state == State::Unseen) {
+            from += i + 1;
+        }
+        // What has arrived already need not stand in front.
+        while self.sent.get(from).map_or(false, |s| s.state == State::Arrived) {
+            from += 1;
+        }
+        let data: Vec<Bytes> =
+            self.sent.range(from..).map(|s| s.segment.slice(SEGMENT_HEADER_LEN..)).collect();
+        let Some(len) = data.iter().map(|d| d.len()).max().map(|len| len + 2) else {
+            return Vec::new();
+        };
+        let first = self.first_sn.wrapping_add(from as u32);
+        let time = self.time_out(now);
+        let mut packets = Vec::with_capacity(n);
+        for _ in 0..n {
+            if !self.spare(HEADER_LEN + REPAIR_HEAD_LEN + 1 + len, now) {
+                break;
+            }
+            self.number = (self.number + 1) % 128;
+            let mut out = BytesMut::with_capacity(HEADER_LEN + REPAIR_HEAD_LEN + 1 + len);
+            out.extend_from_slice(&self.header);
+            out[12] = FLAG_REPAIR;
+            out.extend_from_slice(&first.to_le_bytes());
+            out.extend_from_slice(&[COVERS, self.number]);
+            out.extend_from_slice(&self.window_out);
+            out.extend_from_slice(&time);
+            out.extend_from_slice(&self.expected_out);
+            out.extend_from_slice(&[data.len() as u8]);
+            out.extend_from_slice(&repair::sum(self.number, first, &data, len));
+            packets.push(out);
+            self.bare = 0;
+            self.covered_at = now;
+        }
+        packets
+    }
+
+    /// When some more repair packets are due although nothing new was sent.
+    fn later_at(&self) -> Option<Instant> {
+        let wait = LATER.get(self.later)?;
+        let (last, _) = self.history.back()?;
+        (self.told.is_some() && self.on_the_way > 0).then(|| *last + *wait)
+    }
+
+    fn report_due(&self) -> Option<Instant> {
+        (self.news && self.told_loss.is_some()).then_some(self.report_at)
+    }
+
+    /// When to call `extras` next.
+    fn extras_at(&self) -> Option<Instant> {
+        match (self.later_at(), self.report_due()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// What has to be sent although there is nothing new: some more repair packets for the last
+    /// segments, and the report to the other end.
+    fn extras(&mut self, now: Instant) -> Vec<BytesMut> {
+        let mut out = Vec::new();
+        if self.later_at().map_or(false, |at| at <= now) {
+            self.later += 1;
+            let lately = self.history.len().min(32) as f64;
+            out = self.cover((self.share() * lately * 0.5).ceil() as usize, now);
+        }
+        if self.report_due().map_or(false, |at| at <= now) {
+            self.news = false;
+            self.report_at = now + REPORT_EVERY;
+            let mut report = BytesMut::with_capacity(HEADER_LEN + REPAIR_HEAD_LEN + 4);
+            report.extend_from_slice(&self.header);
+            report[12] = FLAG_REPAIR;
+            report.extend_from_slice(&[0; REPAIR_HEAD_LEN]);
+            report[HEADER_LEN + 4] = REPORT;
+            report.extend_from_slice(&((self.loss_in * 1e4).ceil() as u16).to_le_bytes());
+            report.extend_from_slice(&self.waits.to_le_bytes());
+            out.push(report);
+        }
+        out
+    }
+
+    fn on_report(&mut self, report: &[u8], now: Instant) {
+        let word = |at: usize| u16::from_le_bytes([report[at], report[at + 1]]);
+        if report.len() < 4 {
+            return;
+        }
+        let report = Report { loss: word(0) as f64 / 1e4, waits: word(2) };
+        let Some(before) = self.told.replace(report) else {
+            self.care_at = now;
+            return;
+        };
+        // Whatever is changed shows in the reports a round trip later.
+        let since = now.saturating_duration_since(self.care_at);
+        let more = report.waits.wrapping_sub(before.waits) as i16;
+        if more > 0 && since > self.srtt.unwrap_or_default() + REPORT_EVERY * 2 {
+            self.care = (self.care * 1.6).min(4.0);
+            self.care_at = now;
+        } else if since > Duration::from_secs(10) {
+            self.care = (self.care * 0.85).max(1.0);
+            self.care_at = now;
+        }
+    }
+
     /// KCP's clock, as far as its last datagram tells.
     fn time_out(&self, now: Instant) -> [u8; 4] {
         let since = now.saturating_duration_since(self.clock.1).as_millis() as u32;
@@ -7222,9 +8093,17 @@ impl Control {
         }
         let from = u32::from_le_bytes([datagram[14], datagram[15], datagram[16], datagram[17]]);
         let (count, which) = (datagram[18] as usize, datagram[19]);
-        if count == 0 {
-            self.on_asked(&datagram[head..], which as usize, now);
-            return Vec::new();
+        match datagram[18] {
+            0 => {
+                self.on_asked(&datagram[head..], which as usize, now);
+                return Vec::new();
+            }
+            REPORT => {
+                self.on_report(&datagram[head..], now);
+                return Vec::new();
+            }
+            COVERS => return self.on_cover(from, which, &datagram, now),
+            _ => {}
         }
         if count > MAX_GROUP || which as usize >= repair::MOST {
             return Vec::new();
@@ -7245,10 +8124,75 @@ impl Control {
                 self.repairs.push_back(Repairs { from, count, packets: vec![(which, datagram)] });
             }
         }
-        self.rebuild(from)
+        self.rebuild(from, now)
     }
 
-    fn rebuild(&mut self, sn: u32) -> Vec<BytesMut> {
+    /// Takes in a repair packet that covers a run of segments.
+    fn on_cover(&mut self, from: u32, which: u8, datagram: &Bytes, now: Instant) -> Vec<BytesMut> {
+        let head = HEADER_LEN + REPAIR_HEAD_LEN + 1;
+        let many = datagram[head - 1] as u32;
+        let after = from.wrapping_add(many);
+        if many == 0 || many > MOST_COVERED || after.wrapping_sub(self.next_in) as i32 > 1024 {
+            return Vec::new();
+        }
+        // It also tells that segments were sent of which nothing was seen yet.
+        self.expect(after, now);
+        let known: Vec<Option<Bytes>> =
+            (0..many).map(|i| self.remembered.get(&from.wrapping_add(i)).cloned()).collect();
+        let mut missing = (0..many).filter(|&i| known[i as usize].is_none()).peekable();
+        if missing.peek().is_none()
+            || missing.any(|i| !self.gaps.contains_key(&from.wrapping_add(i)))
+        {
+            // Nothing is missing, or some of it came in too long ago.
+            return Vec::new();
+        }
+        self.repair_head = datagram.slice(..HEADER_LEN + REPAIR_HEAD_LEN);
+        let found = self.puzzle.add(which, from, &known, &datagram[head..]);
+        self.found(found, now)
+    }
+
+    /// Makes KCP's segments of what was worked out.
+    fn found(&mut self, found: Vec<(u32, Vec<u8>)>, now: Instant) -> Vec<BytesMut> {
+        let mut out = Vec::with_capacity(found.len());
+        for (sn, data) in found {
+            if self.gaps.contains_key(&sn) {
+                out.push(kcp_segment(&self.repair_head, sn, &data));
+                self.remembered.insert(sn, data.into());
+                self.filled(sn, now);
+                self.rebuilt += 1;
+            }
+        }
+        out
+    }
+
+    /// Something up to this number was sent, so whatever has not come in yet is missing.
+    fn expect(&mut self, up_to: u32, now: Instant) {
+        while up_to.wrapping_sub(self.next_in) as i32 > 0 {
+            self.missed_in += 1;
+            if !self.remembered.contains_key(&self.next_in) {
+                self.gaps.insert(self.next_in, now);
+            }
+            self.next_in = self.next_in.wrapping_add(1);
+        }
+    }
+
+    /// A segment that was missing is there.
+    fn filled(&mut self, sn: u32, now: Instant) {
+        let Some(since) = self.gaps.remove(&sn) else {
+            return;
+        };
+        let waited = now.saturating_duration_since(since);
+        if waited > LONG_WAIT {
+            // Several at once are one wait.
+            if now.saturating_duration_since(self.waited_at) > LONG_WAIT {
+                self.waits = self.waits.wrapping_add(1);
+            }
+            self.waited_at = now;
+            self.longest = self.longest.max(waited);
+        }
+    }
+
+    fn rebuild(&mut self, sn: u32, now: Instant) -> Vec<BytesMut> {
         let Some(at) = self.repairs.iter().position(|r| (sn.wrapping_sub(r.from) as usize) < r.count) else {
             return Vec::new();
         };
@@ -7268,21 +8212,22 @@ impl Control {
         let mut out = Vec::with_capacity(found.len());
         for (i, data) in found {
             let sn = from.wrapping_add(i as u32);
-            let mut d = BytesMut::with_capacity(HEADER_LEN + SEGMENT_HEADER_LEN + data.len());
-            d.extend_from_slice(&last[..HEADER_LEN]);
-            d[12] = FLAG_DATA | FLAG_ACK;
-            d.extend_from_slice(&last[..4]);
-            d.extend_from_slice(&[CMD_PUSH, 0]);
-            d.extend_from_slice(&last[20..22]);
-            d.extend_from_slice(&last[22..26]);
-            d.extend_from_slice(&sn.to_le_bytes());
-            d.extend_from_slice(&last[26..30]);
-            d.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            d.extend_from_slice(&data);
+            out.push(kcp_segment(&last, sn, &data));
             self.remembered.insert(sn, data.into());
             self.missing.retain(|m| m.0 != sn);
+            self.filled(sn, now);
             self.rebuilt += 1;
-            out.push(d);
+        }
+        out
+    }
+
+    /// What can be rebuilt now that these segments have come in.
+    fn solve(&mut self, datagram: &Bytes, now: Instant) -> Vec<BytesMut> {
+        let mut out = Vec::new();
+        for s in segments(datagram).filter(|s| s.cmd == CMD_PUSH) {
+            out.append(&mut self.rebuild(s.sn, now));
+            let found = self.puzzle.known(s.sn, &s.bytes[SEGMENT_HEADER_LEN..]);
+            out.append(&mut self.found(found, now));
         }
         out
     }
@@ -7380,14 +8325,23 @@ impl Control {
                     delivered: self.delivered,
                     delivered_at: self.delivered_at,
                     first_sent_at: self.first_sent_at,
-                    app_limited: self.delivered < self.app_limited_until,
+                    app_limited: self.app_limited(),
                 };
                 let len = self.sent[i].len();
                 self.emitted += len;
                 self.on_the_way += len;
                 self.last_sent_at = now;
-                if self.easy {
+                if self.told.is_some() {
+                    self.extra_budget += len as f64 * self.limits.extra_part;
+                    self.due += self.share();
+                    self.bare += 1;
+                    self.later = 0;
+                } else if self.easy {
                     self.extra_budget += len as f64 * EXTRA_PART;
+                }
+                self.history.push_back((now, s.sn));
+                while self.history.len() > MOST_COVERED as usize {
+                    self.history.pop_front();
                 }
             }
             out.extend_from_slice(s.bytes);
@@ -7409,7 +8363,7 @@ impl Control {
         let mut out = BytesMut::with_capacity(DATAGRAM_LEN);
         while let Some(&sn) = self.lost.front() {
             let time = self.time_out(now);
-            let app_limited = self.delivered < self.app_limited_until;
+            let app_limited = self.app_limited();
             let i = sn.wrapping_sub(self.first_sn) as usize;
             match self.sent.get_mut(i) {
                 Some(s) if s.state == State::Lost => {
@@ -7510,15 +8464,25 @@ impl Control {
 
     fn note_incoming(&mut self, sn: u32, data: Bytes, now: Instant) {
         let ahead = sn.wrapping_sub(self.next_in);
+        self.news = true;
         if ahead >= 1024 {
             self.missing.retain(|m| m.0 != sn);
+            let since = self.gaps.get(&sn).map(|since| now.saturating_duration_since(*since));
+            if since.map_or(false, |since| since < self.rtt_min.map_or(REORDER, |rtt| rtt / 2)) {
+                // It was not sent again within that time, so it was only overtaken by others.
+                self.missed_in = self.missed_in.saturating_sub(1);
+                self.came_in += 1;
+            }
+            self.filled(sn, now);
         } else {
             if ahead > 0 && self.told_loss.is_some() && self.short() {
-                for i in 0..ahead.min(ASK_FOR as u32) {
-                    self.missing.push_back((self.next_in.wrapping_add(i), now + ASK_AFTER, 0));
+                for sn in (0..ahead.min(ASK_FOR as u32)).map(|i| self.next_in.wrapping_add(i)) {
+                    if !self.remembered.contains_key(&sn) {
+                        self.missing.push_back((sn, now + ASK_AFTER, 0));
+                    }
                 }
             }
-            self.missed_in += ahead;
+            self.expect(sn, now);
             self.came_in += 1;
             self.next_in = sn.wrapping_add(1);
             let all = self.missed_in + self.came_in;
@@ -7644,8 +8608,14 @@ impl Control {
         if self.rtt_min.map_or(true, |m| rtt <= m) {
             self.rtt_min = Some(rtt);
             self.rtt_min_at = now;
+        } else if self.rtt_min.map_or(false, |m| rtt <= m + RTT_NEAR) {
+            // As short as that only if hardly anything waits on the line: nothing to find out, and
+            // no need to hold back what is to be sent.
+            self.rtt_min_at = now;
         } else if self.rtt_probe.is_none() && now.saturating_duration_since(self.rtt_min_at) > RTT_MIN_AGE {
-            if app_limited {
+            // Repair packets can fill a long line as well.
+            let full = !self.short() && self.full_at.map_or(false, |at| at > self.rtt_min_at);
+            if app_limited && !full {
                 // The line is not full, so this is what the round trip is by now.
                 self.rtt_min = Some(rtt);
                 self.rtt_min_at = now;
@@ -7660,6 +8630,8 @@ impl Control {
 /// Rebuilding lost packets: a Reed-Solomon code over bytes. Any `m` repair packets of a group
 /// bring back any `m` of its segments.
 mod repair {
+    use std::sync::OnceLock;
+
     /// Repair packets for one group at most.
     pub const MOST: usize = 12;
 
@@ -7703,16 +8675,19 @@ mod repair {
         inv((128 + which) ^ i as u8)
     }
 
+    /// Every product there is: looking it up is the quickest way without special instructions.
+    fn products() -> &'static [[u8; 256]] {
+        static PRODUCTS: OnceLock<Vec<[u8; 256]>> = OnceLock::new();
+        PRODUCTS.get_or_init(|| {
+            (0..=255).map(|a| std::array::from_fn(|b| mul(a, b as u8))).collect()
+        })
+    }
+
     /// to += k * from, where `from` may be shorter.
     fn add(to: &mut [u8], from: &[u8], k: u8) {
-        if k == 0 {
-            return;
-        }
-        let k = TABLES.log[k as usize] as usize;
+        let times = &products()[k as usize];
         for (t, &f) in to.iter_mut().zip(from) {
-            if f != 0 {
-                *t ^= TABLES.exp[k + TABLES.log[f as usize] as usize];
-            }
+            *t ^= times[f as usize];
         }
     }
 
@@ -7817,9 +8792,215 @@ mod repair {
         Some(found)
     }
 
+    /// The factor of segment `sn` in repair packet `number` of those that cover a run of segments.
+    /// Within 128 of each no two are alike.
+    fn factor_of(number: u8, sn: u32) -> u8 {
+        factor(number % 128, (sn % 128) as usize)
+    }
+
+    /// Repair packet `number` for the segments from `first` on.
+    pub fn sum(number: u8, first: u32, data: &[impl AsRef<[u8]>], len: usize) -> Vec<u8> {
+        let mut out = vec![0; len];
+        for (d, sn) in data.iter().zip(0u32..) {
+            add_segment(&mut out, d.as_ref(), factor_of(number, first.wrapping_add(sn)));
+        }
+        out
+    }
+
+    /// Works lost segments out of repair packets that each cover a run of segments: every one of
+    /// them is an equation, and there have to be as many as there are unknown segments in them.
+    #[derive(Default)]
+    pub struct Puzzle {
+        rows: Vec<Row>,
+    }
+
+    /// The sum of some unknown segments, each times its factor. The first one has the factor 1 and
+    /// is in no other row.
+    struct Row {
+        unknown: Vec<(u32, u8)>,
+        sum: Vec<u8>,
+    }
+
+    impl Row {
+        fn factor(&self, sn: u32) -> Option<u8> {
+            self.unknown.iter().find(|u| u.0 == sn).map(|u| u.1)
+        }
+
+        /// self += k * row
+        fn add(&mut self, row: &Row, k: u8) {
+            if self.sum.len() < row.sum.len() {
+                self.sum.resize(row.sum.len(), 0);
+            }
+            add(&mut self.sum, &row.sum, k);
+            for &(sn, f) in &row.unknown {
+                let f = mul(f, k);
+                match self.unknown.iter().position(|u| u.0 == sn) {
+                    Some(i) if self.unknown[i].1 == f => {
+                        self.unknown.remove(i);
+                    }
+                    Some(i) => self.unknown[i].1 ^= f,
+                    None => self.unknown.push((sn, f)),
+                }
+            }
+        }
+    }
+
+    impl Puzzle {
+        const MOST: usize = 96;
+
+        /// Takes in repair packet `number` for `known.len()` segments from `first` on. Returns
+        /// those that are found out with it.
+        pub fn add(
+            &mut self,
+            number: u8,
+            first: u32,
+            known: &[Option<impl AsRef<[u8]>>],
+            packet: &[u8],
+        ) -> Vec<(u32, Vec<u8>)> {
+            let mut row = Row { unknown: Vec::new(), sum: packet.to_vec() };
+            for (data, i) in known.iter().zip(0u32..) {
+                let sn = first.wrapping_add(i);
+                let k = factor_of(number, sn);
+                match data {
+                    Some(data) if data.as_ref().len() + 2 > packet.len() => return Vec::new(),
+                    Some(data) => add_segment(&mut row.sum, data.as_ref(), k),
+                    None => row.unknown.push((sn, k)),
+                }
+            }
+            if self.rows.len() >= Self::MOST {
+                self.rows.remove(0);
+            }
+            self.place(row);
+            self.solved()
+        }
+
+        /// Segment `sn` has come in by itself.
+        pub fn known(&mut self, sn: u32, data: &[u8]) -> Vec<(u32, Vec<u8>)> {
+            if self.rows.iter().all(|r| r.factor(sn).is_none()) {
+                return Vec::new();
+            }
+            let (with, without): (Vec<Row>, Vec<Row>) =
+                self.rows.drain(..).partition(|r| r.factor(sn).is_some());
+            self.rows = without;
+            for mut row in with {
+                let k = row.factor(sn).unwrap_or(0);
+                if data.len() + 2 > row.sum.len() {
+                    // Not made from this segment.
+                    continue;
+                }
+                add_segment(&mut row.sum, data, k);
+                row.unknown.retain(|u| u.0 != sn);
+                self.place(row);
+            }
+            self.solved()
+        }
+
+        fn place(&mut self, mut row: Row) {
+            for r in &self.rows {
+                if let Some(k) = row.factor(r.unknown[0].0) {
+                    row.add(r, k);
+                }
+            }
+            let Some(&(sn, k)) = row.unknown.first() else {
+                // It tells nothing new.
+                return;
+            };
+            let k = inv(k);
+            row.unknown.iter_mut().for_each(|u| u.1 = mul(u.1, k));
+            let times = &products()[k as usize];
+            row.sum.iter_mut().for_each(|x| *x = times[*x as usize]);
+            for r in &mut self.rows {
+                if let Some(k) = r.factor(sn) {
+                    r.add(&row, k);
+                }
+            }
+            self.rows.push(row);
+        }
+
+        fn solved(&mut self) -> Vec<(u32, Vec<u8>)> {
+            let (done, rest): (Vec<Row>, Vec<Row>) =
+                self.rows.drain(..).partition(|r| r.unknown.len() == 1);
+            self.rows = rest;
+            let mut found = Vec::with_capacity(done.len());
+            for row in done {
+                let n = u16::from_le_bytes([row.sum[0], row.sum[1]]) as usize;
+                if n + 2 <= row.sum.len() {
+                    found.push((row.unknown[0].0, row.sum[2..2 + n].to_vec()));
+                }
+            }
+            found
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// Segments and repair packets as they would be sent, some of them lost: as soon as there
+        /// are as many repair packets as segments are missing in them, everything is there.
+        #[test]
+        fn a_run_of_segments_is_rebuilt() {
+            let mut x = 88172645463325252u64;
+            let mut next = move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 20) as usize
+            };
+            for round in 0..300 {
+                let base = if round % 3 == 0 { u32::MAX - 40 } else { next() as u32 };
+                let (cover, lost_of_100) = (1 + next() % 96, next() % 40);
+                let data: Vec<Vec<u8>> =
+                    (0..200).map(|_| (0..1 + next() % 90).map(|_| next() as u8).collect()).collect();
+                let mut seen: Vec<Option<Vec<u8>>> = vec![None; data.len()];
+                let (mut puzzle, mut number, mut equations) = (Puzzle::default(), 0u8, 0);
+                let note = |found: Vec<(u32, Vec<u8>)>, seen: &mut Vec<Option<Vec<u8>>>| {
+                    for (sn, d) in found {
+                        let i = sn.wrapping_sub(base) as usize;
+                        assert!(seen[i].is_none(), "found twice");
+                        assert_eq!(d, data[i], "round {round} segment {i}");
+                        seen[i] = Some(d);
+                    }
+                };
+                for i in 0..data.len() {
+                    // Now and then one that was missing is sent again.
+                    let again = (next() % 30 == 0).then(|| next() % (i + 1));
+                    let first = (next() % 100 >= lost_of_100).then_some(i);
+                    for i in first.into_iter().chain(again) {
+                        if seen[i].is_none() {
+                            seen[i] = Some(data[i].clone());
+                            note(puzzle.known(base.wrapping_add(i as u32), &data[i]), &mut seen);
+                        }
+                    }
+                    if next() % 3 == 0 {
+                        number = (number + 1) % 128;
+                        let from = (i + 1).saturating_sub(cover);
+                        let part = &data[from..=i];
+                        let len = part.iter().map(|d| d.len()).max().unwrap() + 2;
+                        let first = base.wrapping_add(from as u32);
+                        let packet = sum(number, first, part, len);
+                        if next() % 100 >= lost_of_100 && seen[from..=i].iter().any(|s| s.is_none()) {
+                            equations += 1;
+                            let found = puzzle.add(number, first, &seen[from..=i], &packet);
+                            note(found, &mut seen);
+                        }
+                    }
+                }
+                // Enough repair packets for everything at the end bring back whatever they cover.
+                let from = data.len() - cover;
+                let first = base.wrapping_add(from as u32);
+                for _ in 0..cover + 2 {
+                    number = (number + 1) % 128;
+                    let part = &data[from..];
+                    let len = part.iter().map(|d| d.len()).max().unwrap() + 2;
+                    if seen[from..].iter().any(|s| s.is_none()) {
+                        let packet = sum(number, first, part, len);
+                        note(puzzle.add(number, first, &seen[from..], &packet), &mut seen);
+                    }
+                }
+                assert!(seen[from..].iter().all(|s| s.is_some()), "round {round}: {equations} equations");
+            }
+        }
 
         #[test]
         fn any_loss_up_to_the_number_of_repair_packets_is_rebuilt() {
@@ -7862,6 +9043,22 @@ mod repair {
             assert_eq!([1, 4, 12].map(|n| how_many(n, 1178, 0.005, true)), [1, 1, 2]);
         }
     }
+}
+
+/// A segment as KCP would have received it, from its data and the front part of a repair packet.
+fn kcp_segment(head: &[u8], sn: u32, data: &[u8]) -> BytesMut {
+    let mut d = BytesMut::with_capacity(HEADER_LEN + SEGMENT_HEADER_LEN + data.len());
+    d.extend_from_slice(&head[..HEADER_LEN]);
+    d[12] = FLAG_DATA | FLAG_ACK;
+    d.extend_from_slice(&head[..4]);
+    d.extend_from_slice(&[CMD_PUSH, 0]);
+    d.extend_from_slice(&head[20..22]);
+    d.extend_from_slice(&head[22..26]);
+    d.extend_from_slice(&sn.to_le_bytes());
+    d.extend_from_slice(&head[26..30]);
+    d.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    d.extend_from_slice(data);
+    d
 }
 
 struct Segment<'a> {
@@ -7992,8 +9189,17 @@ pub async fn open(net: Net, limits: Limits, call: bool, within: Duration) -> Res
 /// Holds what a stream needs until it is done with.
 async fn keep(endpoint: KcpEndpoint, id: ConnId, link: Link) {
     let mut let_go = None;
+    let (mut told_at, mut told) = (Instant::now(), 0);
     loop {
         sleep(Duration::from_millis(500)).await;
+        // Once a minute while there is something going on.
+        if told_at.elapsed() >= REPORT_TO_LOG {
+            let moved = link.moved();
+            if moved > told + REPORT_TO_LOG.as_secs() * 1000 {
+                log::info!("UDP with {}: {}", link.peer, link.describe());
+            }
+            (told_at, told) = (Instant::now(), moved);
+        }
         match endpoint.peer_silent_for(&id) {
             Some(silent) if silent < SILENCE => {}
             Some(silent) => {
@@ -8064,17 +9270,39 @@ impl Link {
         }
     }
 
-    /// One line for the log: the line as seen from this end.
+    /// How many bytes were sent, and about how many came in.
+    fn moved(&self) -> u64 {
+        let c = self.lock();
+        c.emitted + c.next_in as u64 * MSS
+    }
+
+    /// For the log: the line as seen from this end.
     pub fn describe(&self) -> String {
         let c = self.lock();
-        format!(
+        let out = c.told.map(|t| t.loss).or(c.told_loss).unwrap_or(c.loss);
+        // The server's status command reads this line up to "rebuilt".
+        let mut line = format!(
             "round trip {} ms, up to {:.0} kB/s, lost on the way out {:.0} %, in {:.0} %, {} rebuilt",
             c.rtt_min.map_or(0, |r| r.as_millis()),
             c.rate() / 1024.0,
-            c.told_loss.unwrap_or(c.loss) * 100.0,
+            out * 100.0,
             c.loss_in * 100.0,
             c.rebuilt
-        )
+        );
+        line += &format!(
+            "; more exactly {:.2} %, {:.2} %; waited for lost ones: here {} times, up to {} ms",
+            out * 100.0,
+            c.loss_in * 100.0,
+            c.waits,
+            c.longest.as_millis()
+        );
+        match c.told {
+            Some(told) => {
+                line += &format!(", there {} times; {:.2} repair packets each", told.waits, c.share())
+            }
+            None => line += "; an older version there",
+        }
+        line
     }
 
     /// The byte stream the program reads and writes.
@@ -8117,18 +9345,17 @@ impl Link {
             if let Some(w) = waker {
                 w.wake();
             }
-            let (question, ask_at) = {
+            let (extras, tell, ask_at, extras_at) = {
                 let mut c = self.lock();
-                (c.ask(now).map(|q| (q, c.tell())), c.ask_at())
+                let mut extras = c.extras(now);
+                extras.extend(c.ask(now));
+                (extras, c.tell(), c.ask_at(), c.extras_at())
             };
-            if let Some((mut datagram, tell)) = question {
+            for mut datagram in extras {
                 datagram[13] = tell;
                 net.send(&datagram).await;
             }
-            let mut wake_at = match (copies.front().map(|c| c.0), ask_at) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let mut wake_at = [copies.front().map(|c| c.0), ask_at, extras_at].into_iter().flatten().min();
             match step {
                 Step::Hand(chunk) => {
                     if let Some(w) = writer.as_mut() {
@@ -8191,11 +9418,7 @@ impl Link {
                         if kept[12] == FLAG_REPAIR {
                             c.on_repair(kept.clone(), now_in)
                         } else {
-                            let mut rebuilt = Vec::new();
-                            for s in segments(&kept).filter(|s| s.cmd == CMD_PUSH) {
-                                rebuilt.append(&mut c.rebuild(s.sn));
-                            }
-                            rebuilt
+                            c.solve(&kept, now_in)
                         }
                     };
                     let mut gone = kept[12] != FLAG_REPAIR && input.send(datagram.into()).await.is_err();
@@ -8415,6 +9638,885 @@ async fn connect_udp(relay_server: &str) -> ResultType<Stream> {
     Ok(Stream::Tcp(FramedStream::from(stream, local_addr)))
 }
 ''',
+    "src/zy_sharp.rs": r'''//! Decides how coarse every single picture is, for the encoder that leaves that to us: AV1 on the
+//! processor.
+//!
+//! What graphics chips make of a page that scrolls is often a whole new picture every time. That is
+//! more than a narrow line carries, so it comes late, or blurred, or both. AV1 as the program sets
+//! it up knows windows and text: it finds what has only moved, and a page that scrolls takes a few
+//! kilobytes for each picture. But its own control of the data rate is made for films. It keeps
+//! pictures coarse for seconds after the whole screen has changed once, and it takes the first
+//! picture after a rest for a chance to send as much as in all that time.
+//!
+//! So here it is decided for each picture how coarse it is:
+//!
+//! - `Look` finds out what is new in it: neither as it was before nor only moved up or down, and
+//!   how much there is to see in that. This tells how big the picture is going to be;
+//! - `Sharp` takes the finest step with which it still arrives in time;
+//! - when a page flies past so fast that even the coarsest step takes too long, what is new is made
+//!   soft before it is encoded. Nobody can read it then, and it takes half as much, or a quarter;
+//! - when the screen rests, what the viewer has is compared with what is there (`Seen`), and what had
+//!   to be coarse is made sharp from top to bottom, as much at once as there is room for. To make
+//!   everything a little sharper again and again would take half as much again;
+//! - in the end what the encoder has left out is sent once more.
+
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+/// What a picture has that the one before it had not.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Change {
+    /// The part of the screen that is different.
+    pub differs: f32,
+    /// The part of it that is new: different, and not only moved up or down.
+    pub new: f32,
+    /// By how many lines the rest has moved.
+    pub moved: i32,
+    /// How many bytes what is new is going to take at the step `MIDDLE`.
+    pub worth: f32,
+}
+
+/// Compares each picture with the one before it.
+///
+/// The screen is cut into strips from top to bottom. Of each line of a strip only a mark is kept, a
+/// number that is a different one as soon as a single point is. Lines that have moved are found by
+/// their marks, and that takes less than a millisecond for the whole screen.
+#[derive(Default)]
+pub struct Look {
+    width: usize,
+    height: usize,
+    now: Vec<u32>,
+    before: Vec<u32>,
+    /// Where a mark is found in the picture before: line + 1, 0 for nowhere, `TWICE` for several.
+    places: Vec<u16>,
+    votes: Vec<u16>,
+    /// Which bands of `BAND` lines are different.
+    bands: Vec<bool>,
+    /// Where each line of a strip was in the picture before, from 1 on; 0 if it is new.
+    from: Vec<u32>,
+    /// Which of them the viewer has soft, and how many of these are still on the screen.
+    soft: Vec<bool>,
+    softs: usize,
+}
+
+const TWICE: u16 = u16::MAX;
+/// The screen is made sharp in bands of so many lines.
+pub const BAND: usize = 64;
+
+impl Look {
+    const STRIPS: usize = 16;
+    const PLACES: usize = 4096;
+    /// Bytes for each point with a different neighbor, and for each with a nearly equal one. The
+    /// rest, the areas of one color, takes nothing. Measured with pages of text, tables and photos.
+    const EDGE: f32 = 0.53;
+    const SOFT: f32 = 0.017;
+
+    /// `luma`: the brightness of the points, `stride` bytes from one line to the next.
+    pub fn at(&mut self, luma: &[u8], stride: usize, width: usize, height: usize) -> Change {
+        let part = width / Self::STRIPS / 8 * 8;
+        self.bands.clear();
+        self.bands.resize(height.div_ceil(BAND), false);
+        self.from.clear();
+        self.softs = 0;
+        if part == 0 || height == 0 || height >= TWICE as usize || luma.len() < stride * height {
+            self.width = 0;
+            self.bands.fill(true);
+            let worth = (width * height) as f32 * 0.05;
+            return Change { differs: 1.0, new: 1.0, moved: 0, worth };
+        }
+        let of = |s: usize| Self::strips(width, s, s + 1);
+        std::mem::swap(&mut self.now, &mut self.before);
+        self.now.clear();
+        for line in luma.chunks(stride).take(height) {
+            for s in 0..Self::STRIPS {
+                self.now.push(mark(&line[of(s)]));
+            }
+        }
+        let first = self.width != width || self.height != height;
+        self.width = width;
+        self.height = height;
+        let differs = if first {
+            self.now.len()
+        } else {
+            self.now.iter().zip(&self.before).filter(|(a, b)| a != b).count()
+        };
+        let moved = if first || differs * 50 < self.now.len() {
+            0
+        } else {
+            self.moved()
+        };
+        let mut change = Change { moved, ..Default::default() };
+        let (mut new, mut edges, mut soft) = (0, 0, 0);
+        for i in 0..self.now.len() {
+            let mark = self.now[i];
+            if !first {
+                let mut there = i;
+                if mark != self.before[i] {
+                    self.bands[i / Self::STRIPS / BAND] = true;
+                    there = (i as i64 + moved as i64 * Self::STRIPS as i64) as usize;
+                }
+                if (moved != 0 || there == i) && self.before.get(there) == Some(&mark) {
+                    self.from.push(there as u32 + 1);
+                    self.softs += (self.soft.get(there) == Some(&true)) as usize;
+                    continue;
+                }
+            }
+            self.from.push(0);
+            new += 1;
+            let at = i / Self::STRIPS * stride;
+            let strip = of(i % Self::STRIPS);
+            let (e, s) = busy(&luma[at + strip.start..at + strip.end]);
+            edges += e;
+            soft += s;
+        }
+        let all = self.now.len() as f32;
+        change.differs = differs as f32 / all;
+        change.new = new as f32 / all;
+        change.worth = edges as f32 * Self::EDGE + soft as f32 * Self::SOFT;
+        change
+    }
+
+    /// The points from one strip up to another one. The last one may be a little wider, up to the edge.
+    fn strips(width: usize, first: usize, end: usize) -> Range<usize> {
+        let part = width / Self::STRIPS / 8 * 8;
+        first * part..if end == Self::STRIPS { width } else { end * part }
+    }
+
+    /// What is new goes soft or not, and what was soft stays so wherever it has moved to, but for so
+    /// many lines from the top.
+    fn settle(&mut self, soften: bool, sharp: usize) {
+        if !soften && self.softs == 0 {
+            self.soft.clear();
+            return;
+        }
+        let before = std::mem::take(&mut self.soft);
+        let mut sharp = sharp;
+        self.softs = 0;
+        for &from in &self.from {
+            let mut soft = soften;
+            if from > 0 {
+                soft = before.get(from as usize - 1) == Some(&true);
+                if soft && sharp > 0 {
+                    sharp -= 1;
+                    soft = false;
+                }
+            }
+            self.soft.push(soft);
+            self.softs += soft as usize;
+        }
+    }
+
+    /// These bands have been made sharp, or everything if there is nothing in the list.
+    fn sharpened(&mut self, bands: &[bool]) {
+        for (i, soft) in self.soft.iter_mut().enumerate() {
+            if *soft && *bands.get(i / Self::STRIPS / BAND).unwrap_or(&true) {
+                *soft = false;
+                self.softs -= 1;
+            }
+        }
+    }
+
+    /// By how many lines most of what differs has moved; 0 if nothing of the kind is found.
+    fn moved(&mut self) -> i32 {
+        let height = self.height as i32;
+        self.votes.clear();
+        self.votes.resize(self.height * 2, 0);
+        let mut asked = 0;
+        for s in 0..Self::STRIPS {
+            let differs =
+                |y: usize| self.now[y * Self::STRIPS + s] != self.before[y * Self::STRIPS + s];
+            if (0..self.height).filter(|&y| differs(y)).count() < self.height / 16 {
+                continue;
+            }
+            self.places.clear();
+            self.places.resize(Self::PLACES, 0);
+            for y in 0..self.height {
+                let place = &mut self.places[place(self.before[y * Self::STRIPS + s])];
+                *place = if *place == 0 { y as u16 + 1 } else { TWICE };
+            }
+            for y in (0..self.height).filter(|&y| differs(y)) {
+                let mark = self.now[y * Self::STRIPS + s];
+                let at = self.places[place(mark)];
+                // An empty line looks like many others and says nothing.
+                if at == TWICE {
+                    continue;
+                }
+                asked += 1;
+                if at != 0 && self.before[(at as usize - 1) * Self::STRIPS + s] == mark {
+                    let vote = &mut self.votes[(at as i32 - 1 - y as i32 + height) as usize];
+                    *vote = vote.saturating_add(1);
+                }
+            }
+        }
+        match self.votes.iter().enumerate().max_by_key(|(_, n)| **n) {
+            Some((at, &n)) if n >= 16 && n as u32 * 6 > asked => at as i32 - height,
+            _ => 0,
+        }
+    }
+}
+
+fn place(mark: u32) -> usize {
+    (mark.wrapping_mul(0x9E37_79B1) >> 20) as usize
+}
+
+fn mark(points: &[u8]) -> u32 {
+    const BY: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut sum = 0x243F_6A88_85A3_08D3u64;
+    let mut words = points.chunks_exact(8);
+    for word in &mut words {
+        let mut eight = [0; 8];
+        eight.copy_from_slice(word);
+        sum = (sum ^ u64::from_le_bytes(eight)).wrapping_mul(BY).rotate_left(29);
+    }
+    for &point in words.remainder() {
+        sum = (sum ^ point as u64).wrapping_mul(BY).rotate_left(29);
+    }
+    (sum ^ sum >> 32) as u32
+}
+
+/// How many points of a line are different from the one next to them, and how many only a little.
+fn busy(points: &[u8]) -> (u32, u32) {
+    let (mut edges, mut soft) = (0, 0);
+    // In pieces, so that the counts fit into a byte and the processor can take many at once.
+    for piece in 0..points.len() / 128 + 1 {
+        let from = piece * 128;
+        let to = (from + 129).min(points.len());
+        if to < from + 2 {
+            break;
+        }
+        let (mut e, mut s) = (0u8, 0u8);
+        for (a, b) in points[from..to - 1].iter().zip(&points[from + 1..to]) {
+            let step = a.max(b) - a.min(b);
+            e += (step > 4) as u8;
+            s += (step > 0) as u8;
+        }
+        edges += e as u32;
+        soft += (s - e) as u32;
+    }
+    (edges, soft)
+}
+
+/// The points `range` of the line `y`, each the mean of `N` x `N` points around it. `size`: the width
+/// and the height of all, and the bytes from one line to the next.
+fn mean<const N: usize>(
+    points: &[u8],
+    (width, height, stride): (usize, usize, usize),
+    y: usize,
+    range: Range<usize>,
+    sums: &mut Vec<u16>,
+    to: &mut [u8],
+) {
+    let first = (N - 1) / 2;
+    let last = N - 1 - first;
+    // what would lie outside is as it is at the edge
+    let (before, after) = (first - first.min(range.start), last - last.min(width - range.end));
+    let columns = range.start + before - first..range.end + last - after;
+    sums.clear();
+    sums.resize(range.len() + N - 1, 0);
+    for line in y..y + N {
+        let line = &points[line.saturating_sub(first).min(height - 1) * stride..][..width];
+        for (sum, point) in sums[before..].iter_mut().zip(&line[columns.clone()]) {
+            *sum += *point as u16;
+        }
+    }
+    let end = before + columns.len();
+    let (left, right) = (sums[before], sums[end - 1]);
+    sums[..before].fill(left);
+    sums[end..].fill(right);
+    for (to, sums) in to[range].iter_mut().zip(sums.windows(N)) {
+        let all: u16 = sums.iter().sum();
+        *to = ((all + (N * N / 2) as u16) / (N * N) as u16) as u8;
+    }
+}
+
+/// What the viewer has on the screen, compared with what is there.
+pub trait Seen {
+    /// How much each band needs to get sharp: for every place of 8x8 points how often its error would
+    /// have to be halved, about, where it is more than so many steps of brightness. Nothing if that is
+    /// not known.
+    fn need(&mut self, natural: f32) -> Vec<f32>;
+    /// Prepares a picture that is as the viewer has it, but for these bands. All of them if there is
+    /// nothing in the list.
+    fn bands(&mut self, bands: &[bool]);
+    /// How many places are off by more than so many steps of brightness on average. If there are any,
+    /// prepares a picture that is as the viewer has it, but for them.
+    fn left_out(&mut self, limit: f32) -> usize;
+}
+
+/// What the line has room for, see `Line` in zy_smooth.rs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Room {
+    /// What it carries, in bytes a millisecond, and what a movement that lasts may take of that.
+    pub rate: f32,
+    pub steady: f32,
+    /// Bytes that are still on their way.
+    pub owed: f32,
+    /// How many ms the line may be busy with one picture that nobody could foresee.
+    pub one: f32,
+}
+
+/// How coarse the next picture is to be. The steps are those of AV1, from 0 to 63.
+pub struct Sharp {
+    look: Look,
+    /// As fine as the picture is wanted, and as coarse as the coarsest part of it is.
+    good: f32,
+    level: f32,
+    /// How many bytes that part has taken, or would have at the step `MIDDLE`.
+    rough: f32,
+    /// How many bytes the whole screen is worth, as far as that is known.
+    whole: f32,
+    /// New things take so many times what `Look` expects: a page that is there all at once, and what
+    /// comes with a movement.
+    trust: [f32; 2],
+    /// In a film most of a picture is much like the one before. It takes this part of what it
+    /// would if it was new.
+    film: f32,
+    /// When the last picture was taken, and what was new in it.
+    last: Option<(Instant, Change)>,
+    /// What is being made now, and whether it is part of a movement.
+    kind: Kind,
+    movement: bool,
+    /// Whether what is new in it goes soft, and how much of what was soft gets sharp along with it,
+    /// in bytes at the step `MIDDLE`.
+    soften: bool,
+    cleared: f32,
+    /// How many bytes of it are for what was coarse before.
+    extra: f32,
+    /// How long the screen had rested before the next picture, if anybody has told.
+    quiet: Option<Duration>,
+    /// Whether it is to mend something.
+    mends: bool,
+    /// How often each band has been made sharp since something changed there, how many bytes the last
+    /// ones were expected to take, and how many times more that really is.
+    done: Vec<u8>,
+    planned: f32,
+    dear: f32,
+    /// How many times more it is looked whether something was left out, and how often that was so.
+    looks: u32,
+    found: u32,
+    /// What the pictures of movements have taken more than the steady rate until then.
+    debt: f32,
+    /// Since when there has been a film, and its last picture.
+    filming: Option<(Instant, Instant)>,
+    /// For the log: the pictures of movements, how many of them were coarser than wanted, how many
+    /// had soft parts, and the sum of their steps.
+    count: (u32, u32, u32, f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    /// Something new with so many bytes at the step `MIDDLE`.
+    Page(f32),
+    /// The same, but it goes on and on and is no scrolling.
+    Film(f32),
+    /// Nothing is new, it only gets sharper.
+    Same,
+}
+
+/// The steps, and how many bytes something new takes there, compared with the step `MIDDLE`.
+const PRICES: [(f32, f32); 15] = [
+    (8.0, 2.0),
+    (12.0, 1.63),
+    (16.0, 1.42),
+    (20.0, 1.28),
+    (25.0, 1.16),
+    (30.0, 1.07),
+    (35.0, 1.0),
+    (40.0, 0.945),
+    (45.0, 0.9),
+    (50.0, 0.845),
+    (55.0, 0.77),
+    (58.0, 0.69),
+    (60.0, 0.6),
+    (62.0, 0.49),
+    (63.0, 0.38),
+];
+
+/// How many it takes to make a page as sharp as that that has been sent at the coarsest step, and how
+/// many of them it does not take if it has been sent at this one.
+const SHARPER: [(f32, f32); 10] = [
+    (14.0, 1.1),
+    (19.0, 0.95),
+    (25.0, 0.76),
+    (30.0, 0.6),
+    (35.0, 0.36),
+    (40.0, 0.2),
+    (45.0, 0.1),
+    (50.0, 0.04),
+    (55.0, 0.015),
+    (60.0, 0.0),
+];
+const SPARED: [(f32, f32); 9] = [
+    (19.0, 0.95),
+    (25.0, 0.78),
+    (30.0, 0.68),
+    (35.0, 0.59),
+    (40.0, 0.5),
+    (45.0, 0.42),
+    (50.0, 0.33),
+    (55.0, 0.17),
+    (60.0, 0.0),
+];
+
+fn at(table: &[(f32, f32)], step: f32) -> f32 {
+    for pair in table.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if step <= b.0 {
+            return a.1 + (b.1 - a.1) * (step - a.0).max(0.0) / (b.0 - a.0);
+        }
+    }
+    table[table.len() - 1].1
+}
+
+impl Sharp {
+    const MIDDLE: f32 = 35.0;
+    /// Coarser than that letters begin to break up, and little is gained by it.
+    const COARSEST: f32 = 60.0;
+    /// A whole new page goes soft if it would take so many times as long as it is meant to even then.
+    /// Right after that it gets sharp.
+    const HEAVY: f32 = 1.6;
+    /// What is new in a movement goes soft if the picture would be so many ms late at the coarsest
+    /// step, and until it would be no more than so many. In a film it takes so many times less then.
+    const LATE: f32 = 90.0;
+    const SOON: f32 = 40.0;
+    const SOFTER: f32 = 2.5;
+    /// If the screen has rested for less than that, two pictures belong to one movement.
+    const CLOSE: Duration = Duration::from_millis(120);
+    /// In a film twice the data make the picture finer by so many steps.
+    const TWICE: f32 = 9.0;
+    /// How many ms of the line the pictures of a movement may keep waiting, and those that make the
+    /// screen sharp.
+    const WAITING: f32 = 45.0;
+    /// And how many ms of the steady rate may be ahead of time.
+    const AHEAD: f32 = 100.0;
+    /// Bytes that every picture takes.
+    const LEAST: f32 = 400.0;
+    /// A band that needs fewer bytes than that is left as it is, and so is one that has been made
+    /// sharp so often: it does not get any better.
+    const LITTLE: f32 = 200.0;
+    const OFTEN: u8 = 2;
+    /// After something has flown past it waits for so long: there may be more of that.
+    const SETTLED: Duration = Duration::from_millis(50);
+    /// So long nothing must have changed before it is looked whether something was left out, and it
+    /// is looked so many times.
+    const RESTED: Duration = Duration::from_millis(150);
+    const LOOKS: u32 = 3;
+    /// What was left out is sent as fine as that, unless it is more than so many places.
+    const MENDING: u32 = 4;
+    const PLACES: usize = 300;
+
+    /// `quality`: 1.0 is the usual one, 2.0 the best.
+    pub fn new(quality: f32) -> Self {
+        let mut sharp = Self {
+            look: Look::default(),
+            good: 0.0,
+            level: 0.0,
+            rough: 0.0,
+            whole: 100_000.0,
+            trust: [1.0; 2],
+            film: 1.0,
+            last: None,
+            kind: Kind::Same,
+            movement: false,
+            soften: false,
+            cleared: 0.0,
+            extra: 0.0,
+            quiet: None,
+            mends: false,
+            done: vec![],
+            planned: 0.0,
+            dear: 1.0,
+            looks: 0,
+            found: 0,
+            debt: 0.0,
+            filming: None,
+            count: (0, 0, 0, 0.0),
+        };
+        sharp.quality(quality);
+        sharp.level = sharp.good;
+        sharp
+    }
+
+    /// Another quality is wanted.
+    pub fn quality(&mut self, quality: f32) {
+        self.good = (25.0 - 6.0 * quality.clamp(0.05, 4.0).log2()).clamp(14.0, 48.0).round();
+    }
+
+    /// How long nothing has changed until now, right before `next`. While a picture is made, or the
+    /// line is full, nobody looks: that does not count as a rest.
+    pub fn rested(&mut self, quiet: Duration) {
+        self.quiet = Some(quiet);
+    }
+
+    /// How coarse the next picture is to be: its brightness, and what the line has room for (`None`
+    /// if that does not matter).
+    pub fn next(
+        &mut self,
+        luma: &[u8],
+        stride: usize,
+        width: usize,
+        height: usize,
+        room: Option<Room>,
+        now: Instant,
+    ) -> u32 {
+        let change = self.look.at(luma, stride, width, height);
+        let step = self.changed(change, room, now);
+        let lines = self.cleared / self.line();
+        self.look.settle(self.soften, lines.round() as _);
+        step
+    }
+
+    /// Whether the picture that `next` was about has soft parts, see `soften`.
+    pub fn soft(&self) -> bool {
+        self.look.softs > 0
+    }
+
+    /// The picture that `next` was about as it is to be sent: soft where the line cannot follow.
+    /// `planes`: where the brightness and the two colors begin in `yuv`, and the bytes from one line
+    /// to the next. `part`: so many points of the screen have one color, in each direction.
+    pub fn soften(&self, yuv: &[u8], planes: [(usize, usize); 3], part: usize, to: &mut Vec<u8>) {
+        to.clear();
+        to.extend_from_slice(yuv);
+        let look = &self.look;
+        let mut sums = vec![];
+        for (i, (start, stride)) in planes.into_iter().enumerate() {
+            let part = if i == 0 { 1 } else { part };
+            let (width, height) = (look.width.div_ceil(part), look.height.div_ceil(part));
+            if yuv.len() < start + stride * height {
+                return;
+            }
+            for y in 0..height {
+                let soft = |s: usize| look.soft.get(y * part * Look::STRIPS + s) == Some(&true);
+                let to = &mut to[start + y * stride..];
+                let mut s = 0;
+                while s < Look::STRIPS {
+                    let first = s;
+                    while s < Look::STRIPS && soft(s) {
+                        s += 1;
+                    }
+                    if s > first {
+                        let of = Look::strips(look.width, first, s);
+                        let of = of.start / part..of.end.div_ceil(part);
+                        let size = (width, height, stride);
+                        if part == 1 {
+                            mean::<4>(&yuv[start..], size, y, of, &mut sums, to);
+                        } else {
+                            mean::<2>(&yuv[start..], size, y, of, &mut sums, to);
+                        }
+                    }
+                    s += 1;
+                }
+            }
+        }
+    }
+
+    /// How many bytes one line of a strip is worth.
+    fn line(&self) -> f32 {
+        (self.whole / self.look.from.len().max(1) as f32).max(0.1)
+    }
+
+    /// The same, where it is known already what is new.
+    pub fn changed(&mut self, change: Change, room: Option<Room>, now: Instant) -> u32 {
+        let (gap, before) = match self.last.replace((now, change)) {
+            Some((at, before)) => (now.saturating_duration_since(at), before),
+            None => (Duration::MAX, Change::default()),
+        };
+        let quiet = self.quiet.take().unwrap_or(gap);
+        let close = gap < Duration::MAX && quiet < Self::CLOSE;
+        // Something moves on and on that is no scrolling: a film, a window that is dragged.
+        let film = close && change.moved == 0 && change.new > 0.1 && before.new > 0.1;
+        if film {
+            self.kind = Kind::Film(change.worth);
+            self.filming = Some((self.filming.map_or(now, |f| f.0), now));
+        } else {
+            self.kind = Kind::Page(change.worth);
+            self.film = 1.0;
+        }
+        if change.new > 0.5 {
+            self.whole = change.worth / change.new;
+        }
+        self.movement = close && (film || change.moved != 0 || change.new < 0.1);
+        self.looks = Self::LOOKS;
+        self.planned = 0.0;
+        if self.look.bands.len() == self.done.len() {
+            let different = self.done.iter_mut().zip(&self.look.bands).filter(|(_, new)| **new);
+            different.for_each(|(done, _)| *done = 0);
+        } else {
+            self.done.clear();
+        }
+        self.cleared = 0.0;
+        let bytes = match room {
+            None => f32::MAX,
+            // What may be on its way: more for a change that is there all at once than for a movement,
+            // where the next picture follows soon. What else gets sharper along with something small
+            // must not take long.
+            Some(room) if !self.movement => {
+                let small = change.new < 0.1 && change.moved == 0;
+                let long = if small { Self::WAITING } else { room.one };
+                (long * room.rate - room.owed).max(long * 0.4 * room.rate)
+            }
+            Some(room) => {
+                let gap = gap.as_secs_f32() * 1000.0;
+                // A short movement may take three times as much as one that goes on and on. That one
+                // gets even, not one picture sharp and the next one blurred.
+                let ahead = (Self::AHEAD * room.steady).max(1.0);
+                self.debt = (self.debt.min(ahead * 1.2) - gap * room.steady).max(0.0);
+                let used = self.debt / ahead;
+                let times = if used < 0.5 { 3.0 - 4.0 * used } else { (1.5 - used).max(0.5) };
+                let share = gap * room.steady;
+                let waiting = Self::WAITING * room.rate - room.owed;
+                waiting.min(share * times).max(share * 0.5)
+            }
+        };
+        let much = self.expected(Self::COARSEST);
+        self.soften = match room {
+            Some(room) if self.movement => {
+                let most = if self.soften { Self::SOON } else { Self::LATE };
+                room.owed + much > most * room.rate
+            }
+            _ => much > bytes * Self::HEAVY,
+        };
+        let soft = self.look.softs as f32 * self.line();
+        if !self.soften && soft > 0.0 {
+            let may = room.map_or(f32::MAX, |room| Self::WAITING * room.rate - room.owed);
+            let spare = (bytes.min(may) - much).max(0.0);
+            self.cleared = (spare / self.trust() / at(&PRICES, Self::COARSEST)).min(soft);
+        }
+        // What is soft is not counted as coarse: it stays as it is until it is made sharp. As long as
+        // there is something of the kind, a finer step would be lost on it.
+        let (step, worth) = if self.soften {
+            self.rough *= (1.0 - change.new).max(0.0);
+            (Self::COARSEST, 0.0)
+        } else if self.cleared < soft {
+            (Self::COARSEST, change.worth + self.cleared)
+        } else {
+            (self.finest(bytes), change.worth + self.cleared)
+        };
+        // In a film every picture is made from the one before, so it gets sharper little by little.
+        let step = if film { step.max(self.level - 3.0) } else { step };
+        if self.movement {
+            self.count.0 += 1;
+            self.count.1 += (step > self.good + 6.0) as u32;
+            self.count.2 += (self.soften || self.look.softs > 0) as u32;
+            self.count.3 += step;
+        }
+        self.take(step, worth)
+    }
+
+    /// For the log, about the time since the last call.
+    pub fn describe(&mut self) -> String {
+        let (pictures, coarse, soft, steps) = std::mem::take(&mut self.count);
+        let pictures = pictures.max(1) as f32;
+        format!(
+            ", step {:.0} (wanted {:.0}, coarser {:.0} %, soft {:.0} %), mended {}",
+            steps / pictures,
+            self.good,
+            coarse as f32 * 100.0 / pictures,
+            soft as f32 * 100.0 / pictures,
+            std::mem::take(&mut self.found),
+        )
+    }
+
+    /// The screen rests, since so long. How coarse the next picture is to be that `seen` has prepared,
+    /// or `None` if everything is as sharp as it is wanted and nothing was left out.
+    pub fn again(
+        &mut self,
+        room: Option<Room>,
+        rested: Duration,
+        seen: &mut impl Seen,
+    ) -> Option<u32> {
+        self.kind = Kind::Same;
+        self.movement = false;
+        self.soften = false;
+        self.cleared = 0.0;
+        self.mends = true;
+        self.planned = 0.0;
+        if self.soft() && rested < Self::SETTLED {
+            return None;
+        }
+        if self.coarse() {
+            if self.sharpen(room, seen) {
+                return Some(self.good as _);
+            }
+            self.look.sharpened(&[]);
+            self.level = self.good;
+            self.rough = 0.0;
+        }
+        if self.looks == 0 || rested < Self::RESTED {
+            return None;
+        }
+        self.looks -= 1;
+        // The coarser it is wanted, the more a place can be off without that.
+        let places = seen.left_out((5.0 + (self.good - 19.0) * 0.45).max(4.0));
+        if places == 0 {
+            self.looks = 0;
+            return None;
+        }
+        self.found += 1;
+        Some(if places > Self::PLACES {
+            self.good as _
+        } else {
+            Self::MENDING
+        })
+    }
+
+    /// Has the next bands that need it prepared, as many as there is room for. Returns whether there
+    /// are any.
+    fn sharpen(&mut self, room: Option<Room>, seen: &mut impl Seen) -> bool {
+        // What is as sharp as it is wanted is off by that much too.
+        let need = seen.need(1.0 + (self.good - 19.0).max(0.0) * 0.1);
+        if need.is_empty() {
+            seen.bands(&[]);
+            self.look.sharpened(&[]);
+            self.level = self.good;
+            self.rough = 0.0;
+            return true;
+        }
+        // What comes in the meantime must not have to wait for long.
+        let may = room.map_or(f32::MAX, |room| Self::WAITING * room.rate - room.owed);
+        let price = 10.0 * (1.0 - (self.good - 19.0) * 0.022) * self.dear;
+        self.done.resize(need.len(), 0);
+        let all = need.iter().sum::<f32>().max(1.0);
+        let (mut taken, mut bands) = (0.0, vec![false; need.len()]);
+        // Those that have not had their turn come first.
+        for turn in 0..Self::OFTEN {
+            for (i, need) in need.iter().enumerate() {
+                if need * price < Self::LITTLE || self.done[i] != turn || bands[i] {
+                    continue;
+                }
+                // At least one, even if it is more than that.
+                if taken > 0.0 && (taken + need) * price > may {
+                    break;
+                }
+                taken += need;
+                bands[i] = true;
+                self.done[i] += 1;
+            }
+            if taken > 0.0 {
+                break;
+            }
+        }
+        if taken == 0.0 {
+            return false;
+        }
+        seen.bands(&bands);
+        self.look.sharpened(&bands);
+        self.planned = taken * price;
+        self.rough *= (1.0 - taken / all).max(0.0);
+        true
+    }
+
+    /// Whether the next picture is to mend something as well. An encoder passes quickly over what has
+    /// not changed, and thin lines that a coarse picture has lost would be missing for good.
+    pub fn mends(&self) -> bool {
+        self.mends
+    }
+
+    /// Whether a good part of the screen has shown a film for so long.
+    pub fn filming(&mut self, long: Duration, now: Instant) -> bool {
+        // A few pictures of another kind in between do not count.
+        if self.filming.map_or(false, |f| f.1 + Self::CLOSE * 3 < now) {
+            self.filming = None;
+        }
+        self.filming.map_or(false, |f| f.0 + long < now)
+    }
+
+    /// Whether the screen shows something that is still coarser than it is wanted.
+    pub fn coarse(&self) -> bool {
+        self.level > self.good || self.soft()
+    }
+
+    /// The picture is made and has so many bytes.
+    pub fn made(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if self.planned > 0.0 {
+            let really = ((bytes as f32 - Self::LEAST) / self.planned).clamp(0.4, 2.5);
+            self.dear = (self.dear * really.powf(0.7)).clamp(0.7, 2.5);
+            self.planned = 0.0;
+        }
+        if self.movement {
+            self.debt += bytes as f32;
+        }
+        let bytes = (bytes as f32 - Self::LEAST - self.extra).max(0.0);
+        let bytes = if self.soften { bytes * Self::SOFTER } else { bytes };
+        match self.kind {
+            Kind::Page(worth) if worth > 10_000.0 && !self.soften => {
+                let really = bytes / worth / at(&PRICES, self.level);
+                let trust = &mut self.trust[self.movement as usize];
+                if self.movement {
+                    *trust = (*trust + (really - *trust) * 0.3).clamp(0.5, 2.0);
+                } else if worth > 25_000.0 && really > 0.6 {
+                    // A picture without letters says nothing about pages, and neither does one page
+                    // that fades into another: that looks new, but it is not.
+                    *trust = (*trust + (really - *trust) * 0.3).clamp(0.8, 1.5);
+                }
+            }
+            Kind::Film(worth) if worth > 1000.0 => {
+                let level = if self.soften { Self::COARSEST } else { self.level };
+                let really = bytes / worth * 2f32.powf((level - Self::MIDDLE) / Self::TWICE);
+                self.film += (really.min(3.0) - self.film) * 0.4;
+            }
+            _ => {}
+        }
+    }
+
+    fn trust(&self) -> f32 {
+        self.trust[self.movement as usize]
+    }
+
+    /// How many bytes the picture is going to have at a step.
+    fn expected(&self, step: f32) -> f32 {
+        let cleared = self.cleared * self.trust() * at(&PRICES, step);
+        let new = match self.kind {
+            Kind::Page(worth) => worth * self.trust() * at(&PRICES, step),
+            Kind::Film(worth) => {
+                let part = self.film * 2f32.powf((Self::MIDDLE - step) / Self::TWICE);
+                return Self::LEAST + worth * part + cleared;
+            }
+            Kind::Same => 0.0,
+        };
+        Self::LEAST + new + cleared + self.sharper(step)
+    }
+
+    /// How many of them are for what was coarse until now and gets sharper along with it.
+    fn sharper(&self, step: f32) -> f32 {
+        if step >= self.level {
+            return 0.0;
+        }
+        let page = at(&SHARPER, step);
+        self.rough * self.trust() * (page - at(&SPARED, self.level)).max(page * 0.3)
+    }
+
+    /// The finest step with which the picture is not bigger than that.
+    fn finest(&self, bytes: f32) -> f32 {
+        let mut step = self.good;
+        while step < Self::COARSEST && self.expected(step) > bytes {
+            step += 1.0;
+        }
+        step
+    }
+
+    fn take(&mut self, step: f32, worth: f32) -> u32 {
+        let film = matches!(self.kind, Kind::Film(_));
+        self.extra = if film { 0.0 } else { self.sharper(step) };
+        self.extra += self.cleared * self.trust() * at(&PRICES, step);
+        let rest = if self.coarse() { self.rough } else { 0.0 };
+        self.rough = if step <= self.good {
+            0.0
+        } else if film {
+            rest.max(worth) // it is the same place again and again
+        } else {
+            (rest + worth).min(rest.max(self.whole))
+        };
+        self.mends = step < self.level || self.cleared > 0.0;
+        // Something new that is coarser makes no difference to the rest.
+        self.level = if worth > 0.0 { step } else { step.min(self.level) };
+        step.round() as _
+    }
+}
+''',
     "src/zy_smooth.rs": r'''//! Keeps the remote picture moving evenly.
 //!
 //! Most screens are redrawn every 16.7 ms. A program that needs only a little longer than that for
@@ -8429,7 +10531,8 @@ async fn connect_udp(relay_server: &str) -> ResultType<Stream> {
 //! - `Flow`: what is on its way to a viewer stays short, and shows what the line carries;
 //! - `Line`: neither a single picture nor a movement gets more data than that;
 //! - `Meter`: how long each step takes, for the log and for the next point;
-//! - `judge`: whether H264 is to be used because H265 is too slow on this computer.
+//! - `judge`: whether H264 is to be used because H265 is too slow on this computer;
+//! - `too_slow`, `rested`: when the graphics chip takes over from the processor, and back.
 //!
 //! The other half is in libs/scrap/src/dxgi/mod.rs: a picture lent by Windows is copied and given
 //! back at once.
@@ -8438,6 +10541,7 @@ async fn connect_udp(relay_server: &str) -> ResultType<Stream> {
 //!
 //! - `Play`: the pictures of a movement are shown at the pace at which they were taken.
 
+use crate::zy_sharp::Room;
 use base::message_proto::{video_frame, VideoFrame};
 use hbb_common::{log, protobuf::Message as _};
 use scrap::CodecFormat;
@@ -8814,6 +10918,33 @@ pub struct Way {
     /// wait there lately; found out by `Flow`.
     pub carries: Option<f32>,
     pub late: f32,
+    /// Over a long way: how quickly single big pictures got through, in bytes a millisecond. A lost
+    /// packet can make that far too little, so it only counts for how big one may be.
+    pub single: Option<f32>,
+}
+
+/// What `Flow` has found out about the line of one viewer, see `Way`.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Found {
+    pub carries: Option<f32>,
+    pub late: f32,
+    pub single: Option<f32>,
+}
+
+impl Way {
+    /// The longest way and the narrowest line. `screens`: how many share it.
+    pub fn of(far: Option<u32>, lines: &[Found], screens: usize) -> Self {
+        let part = 1.0 / screens.max(1) as f32;
+        let least = |what: fn(&Found) -> Option<f32>| {
+            lines.iter().filter_map(|l| what(l)).reduce(f32::min).map(|rate| rate * part)
+        };
+        Self {
+            far,
+            carries: least(|l| l.carries),
+            late: lines.iter().fold(0.0, |most, l| l.late.max(most)),
+            single: least(|l| l.single),
+        }
+    }
 }
 
 /// How much data the line gets.
@@ -8829,8 +10960,8 @@ pub struct Way {
 ///   chips, vpxcodec.rs for the processor), and what it lacks in sharpness follows at once;
 /// - during a movement the encoder makes a little less than the line carries, whatever quality is
 ///   set. The pictures are less sharp then, but there are as many as before, and they are not late;
-/// - over a long way nobody can tell in time what the line does, so after a big picture the next one
-///   is not taken before most of it should be through.
+/// - over a long way it takes a while until the line has answered, so after a big picture the next
+///   one is not taken before most of it should be through.
 ///
 /// Between computers of the same network everything arrives at once, and none of this is needed.
 pub struct Line {
@@ -8867,7 +10998,10 @@ impl Line {
 
     const ONE: u32 = 125; // ms of the data rate one picture may have
     const LEAST: f32 = 80_000.0; // bytes it may have in any case: more than scrolling ever needs
+    const LEAST_FAR: f32 = 30_000.0;
     const ROOM: f32 = 0.85; // of what the line carries
+    const UNKNOWN: f32 = 625.0; // bytes a millisecond: what is taken for granted until it is known
+    const NARROW: f32 = 800.0; // bytes a millisecond
 
     pub fn new(way: Way) -> Self {
         let now = Instant::now();
@@ -8896,8 +11030,22 @@ impl Line {
         self.way.far.map_or(false, |far| far <= Self::NEAR)
     }
 
+    fn short(&self) -> bool {
+        self.way.far.map_or(false, |far| far <= Flow::SHORT.as_millis() as u32)
+    }
+
+    /// How quickly one picture gets through, as far as that is known.
+    fn one(&self) -> Option<f32> {
+        self.way.single.filter(|_| !self.short()).or(self.way.carries)
+    }
+
     fn least(&self) -> u32 {
-        let line = match self.way.carries {
+        let line = match self.one() {
+            // The way there takes long enough. What a window that opens lacks in sharpness is there
+            // a moment later, and that is sooner than the whole of it could have been.
+            Some(carries) if !self.short() => {
+                (carries * 140.0).clamp(Self::LEAST_FAR, Self::LEAST)
+            }
             // 90 ms of the line; up to 210 ms where that would be too little for a page that scrolls
             Some(carries) => (carries * 90.0).max((carries * 210.0).min(Self::LEAST)),
             None => Self::LEAST,
@@ -8915,9 +11063,9 @@ impl Line {
     /// The way and the data rate as they are now. Returns whether `one_picture` has changed.
     pub fn is(&mut self, way: Way, kbps: u32) -> bool {
         self.settle(Instant::now());
-        self.rate = way.carries.unwrap_or(kbps as f32 / 8.0 * Self::PULL);
         let before = self.near();
         self.way = way;
+        self.rate = self.one().unwrap_or(kbps as f32 / 8.0 * Self::PULL);
         // The measurements vary by a third, and that is no reason to disturb the encoder.
         let (least, now) = (self.least(), self.least);
         let other = least > now / 2 * 3 || least < now / 3 * 2;
@@ -8940,7 +11088,9 @@ impl Line {
     fn part_at(&mut self, now: Instant) -> f32 {
         let part = match self.way.carries {
             Some(carries) if self.full > 0.0 && !self.near() => {
-                carries * Self::ROOM / self.full * self.trim
+                // Over a long way too much is noticed late, and then there is more to make good.
+                let jam = if self.short() { 1.0 } else { (1.0 - self.way.late / 1000.0).max(0.3) };
+                carries * Self::ROOM / self.full * self.trim * jam
             }
             _ => 1.0,
         }
@@ -8959,9 +11109,10 @@ impl Line {
     /// For the log.
     pub fn describe(&self) -> String {
         format!(
-            "round trip {} ms, line carries {:.0} kbit/s, encoder gets {:.2}",
+            "round trip {} ms, line carries {:.0} kbit/s ({:.0} for one picture), encoder gets {:.2}",
             self.way.far.unwrap_or_default(),
             self.way.carries.unwrap_or_default() * 8.0,
+            self.way.single.unwrap_or_default() * 8.0,
             self.part,
         )
     }
@@ -9009,13 +11160,21 @@ impl Line {
             self.trim = 1.0;
             return;
         };
-        if self.moving < Duration::from_millis(300)
-            || now < self.trimmed + Duration::from_millis(300)
-        {
+        // What was changed last has to show first: over a long way that takes longer.
+        let settled = Duration::from_millis(300 + self.way.far.unwrap_or_default() as u64);
+        if self.moving < settled || now < self.trimmed + settled {
             return;
         }
         let late = self.way.late;
-        if late > 35.0 && self.made > carries || late > 60.0 && self.made > carries * 0.8 {
+        if !self.short() {
+            // `Flow` finds out by itself when there is room for more.
+            if late > Flow::LATE && self.made > carries * 0.6 {
+                self.trim = (self.trim * 0.85).max(0.5);
+            } else {
+                self.trim = (self.trim * 1.1).min(1.0);
+            }
+            self.trimmed = now;
+        } else if late > 35.0 && self.made > carries || late > 60.0 && self.made > carries * 0.8 {
             self.trim = (self.trim * (carries * Self::ROOM / self.made).clamp(0.7, 0.9)).max(0.3);
             self.trimmed = now;
         } else if late < 35.0 && self.part < 1.0 {
@@ -9029,6 +11188,31 @@ impl Line {
     pub fn again(&mut self, bytes: usize, now: Instant) {
         self.add(bytes, now);
         self.sharpen = self.sharpen.saturating_sub(1);
+    }
+
+    /// What there is room for, if the next picture can be made exactly as big as that; `None` close
+    /// by, where it does not matter. See zy_sharp.rs.
+    pub fn room(&mut self, now: Instant) -> Option<Room> {
+        if self.near() {
+            return None;
+        }
+        self.settle(now);
+        let rate = self.one().unwrap_or(Self::UNKNOWN);
+        // Something had to wait although the line should have been free: it carries less than that.
+        let late = (1.0 - (self.way.late - 40.0) / 300.0).clamp(0.4, 1.0);
+        // For the same quality a graphics chip gets half as much again.
+        let wanted = self.full * 1.5;
+        Some(Room {
+            rate: rate * late,
+            steady: self.way.carries.map_or(wanted, |c| wanted.min(c * Self::ROOM * late)),
+            owed: self.owed,
+            one: if self.short() { 120.0 } else { 140.0 },
+        })
+    }
+
+    /// Whether the line carries less than a graphics chip needs for a sharp picture.
+    pub fn narrow(&self) -> bool {
+        self.way.carries.map_or(false, |carries| carries < Self::NARROW)
     }
 
     /// Whether the last picture is still being made sharp.
@@ -9051,9 +11235,8 @@ impl Line {
 
     fn pause(&mut self, now: Instant) -> Option<Duration> {
         self.settle(now);
-        let short = self.way.far.map_or(false, |far| far <= Flow::SHORT.as_millis() as u32);
         let over = self.owed - self.rate * Self::WAITING;
-        (self.big && !short && over > 0.0)
+        (self.big && !self.short() && over > 0.0)
             .then(|| Duration::from_secs_f32(over / self.rate / 1000.0))
     }
 }
@@ -9132,6 +11315,12 @@ impl Meter {
         }
         self.recent.push_back(ms(work));
         self.fresh += 1;
+    }
+
+    /// Something rare was going on, so the last picture tells nothing about the usual time.
+    pub fn unusual(&mut self) {
+        self.recent.pop_back();
+        self.fresh = self.fresh.saturating_sub(1);
     }
 
     /// How big the picture was.
@@ -9220,6 +11409,79 @@ pub fn judge(codec: CodecFormat, wanted: u32, work: f32) -> Option<bool> {
     slow
 }
 
+/// AV1 on the processor comes first, because windows and text take a fraction of the data with it
+/// (zy_sharp.rs). But a film that fills the screen can be too much for the processor, and where the
+/// line has room for it there is no reason to keep it so busy. Then the graphics chip takes over. As
+/// soon as the screen rests AV1 is back, when nobody notices the change; if it turns out to be too
+/// slow again and again, that takes longer every time.
+struct Turn {
+    /// Since when the graphics chip has its turn, and how often it came to that.
+    since: Option<Instant>,
+    times: u32,
+    /// Since when AV1 has been back.
+    back: Option<Instant>,
+}
+
+static TURN: Mutex<Turn> = Mutex::new(Turn { since: None, times: 0, back: None });
+
+/// `work`: the usual time for one picture with AV1, in ms. `narrow`: the line carries so little that
+/// some pictures less are better than coarse or late ones. Returns whether it is too long.
+pub fn too_slow(wanted: u32, work: f32, narrow: bool) -> bool {
+    TURN.lock().unwrap().too_slow(wanted, work, narrow, Instant::now())
+}
+
+/// A film is shown, and the graphics chip can do that as well.
+pub fn film() {
+    TURN.lock().unwrap().film(Instant::now());
+}
+
+/// `still`: how long nothing has changed on the screen. Returns whether AV1 is to be used again.
+pub fn rested(still: Duration) -> bool {
+    TURN.lock().unwrap().rested(still, Instant::now())
+}
+
+impl Turn {
+    const STILL: Duration = Duration::from_secs(1);
+    const FIRST: Duration = Duration::from_secs(20);
+    const LONGEST: Duration = Duration::from_secs(600);
+
+    fn too_slow(&mut self, wanted: u32, work: f32, narrow: bool, now: Instant) -> bool {
+        let most = (1200.0 / wanted.max(1) as f32).min(30.0) * if narrow { 1.5 } else { 1.0 };
+        if work <= most || self.since.is_some() {
+            return false;
+        }
+        // It was quick enough for a long time, so this is something else.
+        if self.back.map_or(false, |back| back + Self::LONGEST < now) {
+            self.times = 0;
+        }
+        self.since = Some(now);
+        self.times += 1;
+        log::info!("smooth: AV1 takes {work:.1} ms for one picture, the graphics chip takes over");
+        true
+    }
+
+    fn film(&mut self, now: Instant) {
+        if self.since.is_none() {
+            self.since = Some(now);
+            self.times = self.times.max(1);
+            log::info!("smooth: a film, the graphics chip takes over");
+        }
+    }
+
+    fn rested(&mut self, still: Duration, now: Instant) -> bool {
+        let Some(since) = self.since else {
+            return false;
+        };
+        let wait = (Self::FIRST * 2u32.pow((self.times - 1).min(5))).min(Self::LONGEST);
+        if still < Self::STILL || now < since + wait {
+            return false;
+        }
+        self.since = None;
+        self.back = Some(now);
+        true
+    }
+}
+
 impl Judge {
     fn next(self, codec: CodecFormat, wanted: u32, work: f32) -> (Self, Option<bool>) {
         // the rest of the time is for taking the picture and for unevenness
@@ -9254,7 +11516,9 @@ fn ms(time: Duration) -> f32 {
 ///   was sent between the questions. So it is known how much that is, and `Line` can see to it that
 ///   nothing has to wait in the first place.
 ///
-/// Only over a short way: over a long one the answers come too late to be of use.
+/// Over a long way the answers come too late to tell about the next picture, and a lost packet that
+/// has to be sent again holds one back for a quarter of a second. There it is the second point that
+/// counts, and a single late answer means nothing.
 #[derive(Default)]
 pub struct Flow {
     asked: VecDeque<Question>,
@@ -9266,6 +11530,11 @@ pub struct Flow {
     /// How long an answer takes when nothing is in its way, and when that was seen last.
     usual: Option<(Duration, Instant)>,
     quickest: Option<Duration>,
+    /// Over a long way: the quickest answer of the last seconds, and of as many before.
+    lately: Option<(Instant, Duration, Duration)>,
+    /// And when the line was busy without a pause; since when it is, and what had been sent then.
+    busy: Option<Instant>,
+    jam: Option<(Instant, u64)>,
     /// The question that was sent when nothing else was on its way.
     alone: i64,
     /// The last answer: when it came, how much later than usual, and to which question.
@@ -9273,8 +11542,9 @@ pub struct Flow {
     /// What the line carries, in bytes a millisecond.
     seen: VecDeque<f32>,
     carries: Option<f32>,
-    /// How many ms later than usual the last answers came.
-    late: VecDeque<(Instant, f32)>,
+    single: Option<f32>,
+    /// The last answers: when each came, how many ms later than usual, and to which question.
+    late: VecDeque<(Instant, f32, Question)>,
     /// Since when nothing had to wait, and what was sent since then.
     easy: Option<(Instant, u64)>,
     /// The displays of which no picture is taken for now.
@@ -9297,6 +11567,7 @@ impl Flow {
     const EVERY: Duration = Duration::from_millis(40);
     /// How much longer than usual an answer may take.
     const MORE: Duration = Duration::from_millis(80);
+    const MORE_FAR: Duration = Duration::from_millis(400);
     /// After this long without an answer there is no point in waiting for it.
     const LOST: Duration = Duration::from_millis(1500);
     /// This much later than usual still counts as usual, and it has to be seen this often.
@@ -9305,13 +11576,19 @@ impl Flow {
     /// A picture of so many bytes gets a question before and one after it.
     const BIG: usize = 20_000;
     const LATELY: Duration = Duration::from_millis(300);
+    const LATELY_FAR: Duration = Duration::from_millis(200);
+    /// Over a long way: what is late by less than this need not have waited behind something else.
+    const LATE: f32 = 50.0; // ms
+    /// Lost packets alone hardly ever make all answers late for so long.
+    const LONG: Duration = Duration::from_secs(1);
+    /// How long to go without a jam before it is tried whether the line carries more.
+    const CALM: Duration = Duration::from_secs(10);
     const AT_ONCE: Duration = Duration::from_millis(2);
 
-    /// How long an answer usually takes, for a short way. It stays one when others use the line as
-    /// well and everything takes longer.
-    fn short(&self) -> Option<Duration> {
-        self.quickest.filter(|quickest| *quickest <= Self::SHORT)?;
-        self.usual.map(|u| u.0)
+    /// Whether it is a short way. It stays one when others use the line as well and everything takes
+    /// longer.
+    fn short(&self) -> bool {
+        self.quickest.map_or(false, |quickest| quickest <= Self::SHORT)
     }
 
     /// Whether too much is on its way.
@@ -9320,11 +11597,12 @@ impl Flow {
     }
 
     fn full_at(&self, now: Instant) -> bool {
-        let (Some(usual), Some(oldest)) = (self.short(), self.asked.front()) else {
+        let (Some((usual, _)), Some(oldest)) = (self.usual, self.asked.front()) else {
             return false;
         };
+        let more = if self.short() { Self::MORE } else { Self::MORE_FAR };
         let waited = now.saturating_duration_since(oldest.at);
-        waited < usual + Self::LOST && (self.emptying || waited > usual + Self::MORE)
+        waited < usual + Self::LOST && (self.emptying || waited > usual + more)
     }
 
     pub fn hold(&mut self, display: usize) {
@@ -9337,7 +11615,7 @@ impl Flow {
         }
         // What takes longer all the time may have become the usual thing, because others use the
         // line as well. That shows as soon as nothing of ours is on its way.
-        self.emptying |= self.usual.map_or(false, |u| u.1 + Self::RENEW < now);
+        self.emptying |= self.short() && self.usual.map_or(false, |u| u.1 + Self::RENEW < now);
     }
 
     /// Something else than a picture was handed to the connection.
@@ -9361,7 +11639,7 @@ impl Flow {
         if renew {
             self.alone = self.number - 1;
         } else if bytes < Self::BIG
-            || self.short().is_none()
+            || self.usual.is_none()
             || self.asked.back().map_or(false, |a| a.at + Self::AT_ONCE > now)
         {
             return None;
@@ -9378,7 +11656,7 @@ impl Flow {
         self.bytes += bytes as u64;
         self.handed = self.begun;
         let due = self.asked.back().map_or(true, |a| a.at + Self::EVERY <= now);
-        (due || bytes >= Self::BIG && self.short().is_some()).then(|| self.ask(now))
+        (due || bytes >= Self::BIG).then(|| self.ask(now))
     }
 
     fn ask(&mut self, now: Instant) -> i64 {
@@ -9427,17 +11705,29 @@ impl Flow {
             }
             _ => self.usual = Some((took, now)),
         }
-        let Some(usual) = self.short() else {
-            self.answer = None;
-            self.seen.clear();
-            self.carries = None;
-            self.late.clear();
-            return;
-        };
+        if !self.short() {
+            // Nothing is ever held back to see how long an answer takes on an empty line. But now
+            // and then it is empty, so it is the quickest one of the last seconds.
+            let (since, least, before) = self.lately.unwrap_or((now, took, took));
+            let least = least.min(took);
+            self.lately = Some(if since + Self::RENEW < now {
+                (now, took, least)
+            } else {
+                (since, least, before)
+            });
+            self.usual = Some((least.min(before), now));
+        }
+        let usual = self.usual.map_or(took, |u| u.0);
         let late = took.saturating_sub(usual);
-        self.late.push_back((now, ms(late)));
-        while self.late.front().map_or(false, |l| l.0 + Self::LATELY < now) {
+        self.late.push_back((now, ms(late), question));
+        // On a narrow line with a long queue the answers come rarely.
+        let lately = if self.short() { Self::LATELY } else { Self::LATELY_FAR };
+        while self.late.len() > 4 && self.late.front().map_or(false, |l| l.0 + lately < now) {
             self.late.pop_front();
+        }
+        if !self.short() {
+            self.learn_far(question, now);
+            return;
         }
         if let Some((came, late, before)) = self.answer.replace((now, late, question)) {
             let bytes = question.bytes.saturating_sub(before.bytes);
@@ -9452,22 +11742,88 @@ impl Flow {
             let ours = (0.8..1.25).contains(&(time / asked.max(0.1)));
             self.unhindered(bytes, question.at);
             if bytes >= Self::BIG as u64 / 2 && waiting && !ours {
-                let time = time.max(2.0);
-                if self.seen.len() == 5 {
-                    self.seen.pop_front();
-                }
-                self.seen.push_back(bytes as f32 / time);
-                let mut sorted: Vec<f32> = self.seen.iter().cloned().collect();
-                sorted.sort_by(|a, b| a.total_cmp(b));
-                self.carries = Some(sorted[sorted.len() / 2]);
+                self.sample(bytes as f32 / time.max(2.0));
+                self.carries = self.middle();
             }
+        }
+    }
+
+    fn sample(&mut self, rate: f32) {
+        if self.seen.len() == 5 {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(rate);
+    }
+
+    fn middle(&self) -> Option<f32> {
+        let mut sorted: Vec<f32> = self.seen.iter().cloned().collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        sorted.get(sorted.len() / 2).copied()
+    }
+
+    // Over a long way: as long as every answer is late the line is busy without a pause, and what
+    // gets through then is what it carries.
+    fn learn_far(&mut self, question: Question, now: Instant) {
+        if let Some((came, _, before)) = self.answer.replace((now, Duration::ZERO, question)) {
+            let bytes = question.bytes.saturating_sub(before.bytes);
+            if bytes >= Self::BIG as u64 && question.at <= before.at + Self::AT_ONCE * 5 {
+                let time = ms(now.saturating_duration_since(came));
+                self.sample(bytes as f32 / time.max(2.0));
+                self.single = self.middle();
+                if self.carries.is_none() {
+                    // To begin with; see `unhindered`.
+                    self.carries = self.single.map(|single| single * 1.3);
+                }
+            }
+        }
+        let Some(&last) = self.late.iter().rev().nth(1) else {
+            return;
+        };
+        self.unhindered(question.bytes.saturating_sub(last.2.bytes), question.at);
+        if self.lateness() <= Self::LATE {
+            self.jam = None;
+            return;
+        }
+        let (since, sent) = *self.jam.get_or_insert((now, question.bytes));
+        // After a lost packet everything behind it comes at once. So this is about how quickly most
+        // of the bytes came, and not about how long they took altogether. And if the answers came in
+        // the same rhythm as the questions, that was ours: then the way has only become longer.
+        let mut steps: Vec<(f32, u64)> = (self.late.iter())
+            .zip(self.late.iter().skip(1))
+            .filter_map(|(a, b)| {
+                let bytes = b.2.bytes.saturating_sub(a.2.bytes);
+                let time = ms(b.0.saturating_duration_since(a.0)).max(0.5);
+                let asked = ms(b.2.at.saturating_duration_since(a.2.at)).max(0.1);
+                (!(0.8..1.25).contains(&(time / asked))).then(|| (bytes as f32 / time, bytes))
+            })
+            .collect();
+        steps.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let half = steps.iter().map(|s| s.1).sum::<u64>() / 2;
+        let mut sum = 0;
+        let found = steps.iter().find(|s| {
+            sum += s.1;
+            sum > half
+        });
+        if let Some(&(mut through, _)) = found {
+            // After a while the whole of it can be told as well, lost packets or not.
+            let time = now.saturating_duration_since(since);
+            if time >= Self::LONG {
+                through = through.min(question.bytes.saturating_sub(sent) as f32 / ms(time));
+            }
+            self.carries = Some(match self.carries {
+                // What came at once after a lost packet; a line that is jammed has no more room.
+                Some(carries) if through > carries * 1.5 => carries,
+                Some(carries) => carries + (through - carries) * 0.3,
+                None => through,
+            });
+            self.busy = Some(now);
         }
     }
 
     // As long as nothing has to wait, a line carries at least what it is given. So that is how it
     // is noticed that it carries more than it did when it was measured.
     fn unhindered(&mut self, bytes: u64, asked: Instant) {
-        let waited = self.late.iter().any(|l| l.1 > 35.0);
+        let waited = self.lateness() > 35.0;
         let Some((since, sum)) = self.easy.filter(|_| !waited) else {
             self.easy = Some((asked, 0));
             return;
@@ -9479,18 +11835,46 @@ impl Flow {
         }
         self.easy = Some((asked, 0));
         let given = sum as f32 / time;
-        if self.carries.map_or(false, |carries| given > carries) {
+        let Some(carries) = self.carries else {
+            return;
+        };
+        if given > carries {
             self.carries = Some(given);
-            self.seen.clear();
-            self.seen.push_back(given);
+            if self.short() {
+                self.seen.clear();
+                self.seen.push_back(given);
+            }
+        } else if !self.short() && given > carries * 0.6 {
+            // It gives what it may, so the line may have room for more. That is found out little by
+            // little, and not again soon after a jam: a jam is noticed late.
+            if self.busy.map_or(true, |at| at + Self::CALM < asked) {
+                self.carries = Some(carries * 1.06);
+            }
         }
     }
 
-    /// What the line carries, in bytes a millisecond, as soon as that is known, and how many ms
-    /// something had to wait there lately.
-    pub fn found(&self) -> Option<(f32, f32)> {
-        let late = self.late.iter().fold(0.0, |most: f32, l| most.max(l.1));
-        self.carries.map(|carries| (carries, late))
+    /// How many ms something had to wait lately. Over a long way that is the least that any answer
+    /// says: behind something else all of them are late, after a lost packet only some.
+    fn lateness(&self) -> f32 {
+        if self.short() {
+            return self.late.iter().fold(0.0, |most, l| l.1.max(most));
+        }
+        let (Some(first), Some(last)) = (self.late.front(), self.late.back()) else {
+            return 0.0;
+        };
+        if self.late.len() < 4 || last.0.saturating_duration_since(first.0) < Self::LATELY_FAR / 2 {
+            return 0.0;
+        }
+        self.late.iter().fold(f32::MAX, |least, l| l.1.min(least))
+    }
+
+    /// What is known of the line by now.
+    pub fn found(&self) -> Found {
+        Found {
+            carries: self.carries,
+            late: self.lateness(),
+            single: self.single,
+        }
     }
 
     /// The displays that have to go on although no answer came.
