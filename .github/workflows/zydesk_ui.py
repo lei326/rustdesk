@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 改动脚本（版本 17）。
+"""ZyDesk 改动脚本（版本 18）。
 
 编译时由 my-windows-build.yml 调用，直接修改官方源码：
   1. 主色从蓝色改成青绿色
@@ -178,6 +178,20 @@
      - 被控端是新版本就有效果，控制端是旧版本也能连、也能看到
      - 日志里 smooth: 开头的一行，用 AV1 时后面多了 step：实际用的一档和想要的一档，越小越清楚；
        coarser 和 soft 是有百分之几的画面比想要的粗、带着柔化的部分；mended 是补发了几次漏掉的地方
+ 35. （版本 18）更多网络能直连：
+     - 公司的路由器常常给每个目的地换一个端口，服务器看到的端口对另一台电脑就没有用。以前遇到
+       这种路由器直接走中转，现在照样先试直连（src/zy_punch.rs）：对方从哪个端口发来都接受，
+       还试一试旁边的几个端口，因为很多路由器只是顺着用下一个
+     - 另一边的路由器（多半在家里）支持 UPnP 的，请它在建立连接的这一会儿把这一个端口打开
+       （src/zy_router.rs）。连上 15 秒后关掉，没连上马上关掉；程序没来得及关，路由器 2 分钟后
+       也会自己关。只问自己网络里的路由器，只开这一次连接用的端口。家里有两层的（运营商的光猫
+       后面再接自己的路由器），两层都请
+     - 两边都要是新版本。两边的路由器都换端口，或者家里那边既不支持 UPnP 又不肯放行的，仍走中转
+     - 中转总是先准备好。直连还在试的时候，中转最多等 1.8 秒；和同一台电脑连着 3 次没能直连，
+       以后只等 0.7 秒。以前有的路由器会让中转抢在直连前面
+     - 请求或回答在路上丢了，1 秒后就再问一次，以前是 3 秒
+     - “显示连接质量”里的文字跟随界面语言，多了一行“连接方式”：直连或中继
+     - 日志里 direct way over UDP 和 router: 开头的几行，说的是直连是怎么接通的
 
 每一处都是“找到原文 -> 换成新文”。原文找不到、或者次数不对时，脚本会报错停下，
 不会编出改了一半的东西。它只改这次编译用的临时副本，不改仓库里的源码。
@@ -199,7 +213,7 @@ import os
 import re
 import sys
 
-UI_VERSION = "17"
+UI_VERSION = "18"
 
 ROOT = os.environ.get("ZY_ROOT", ".")
 
@@ -245,6 +259,7 @@ SC_DXGI = "libs/scrap/src/dxgi/mod.rs"
 SC_CODEC = "libs/scrap/src/common/codec.rs"
 SC_VPX = "libs/scrap/src/common/vpxcodec.rs"
 SC_AOM = "libs/scrap/src/common/aom.rs"
+OVERLAY = "flutter/lib/common/widgets/overlay.dart"
 RS_REFRESH = "src/server/video_service/static_refresh.rs"
 RS_CONN = "src/server/connection.rs"
 CONSTS = "flutter/lib/consts.dart"
@@ -252,6 +267,7 @@ BUILD_PY = "build.py"
 # 官方的子仓库。只检查界面代码的那个任务不下载它，那时这一处跳过（见 main）
 HBB_DIR = "libs/hbb_common"
 HBB_CONFIG = HBB_DIR + "/src/config.rs"
+HBB_UDP = HBB_DIR + "/src/udp.rs"
 
 PATCHES = []
 
@@ -5765,12 +5781,12 @@ patch(BUILD_PY, "编译前，先改好显卡编码器的库", r"""    if not ski
 """)
 
 
-# ---------------------------------------------------------------- 9k. 直连更顺，延迟不突然变高，跨国更顺，滑动不糊（版本 14 到 17）
+# ---------------------------------------------------------------- 9k. 直连更顺，延迟不突然变高，跨国更顺，滑动不糊，更多网络能直连（版本 14 到 18）
 #
 # 传输的部分在 src/zy_link.rs 和 src/zy_relay.rs 里；线路能传多少、一张画面可以多大、什么时候
 # 显示，在 src/zy_smooth.rs 的 Flow、Line 和 Play 里；AV1 的每张画面多清楚，在 src/zy_sharp.rs
 # 里；显卡编码器的那一半在 res/zy_encoder.py 里。这里是把它们接到原来的代码上，再加上处理器
-# 压缩的 VP9 和 AV1。
+# 压缩的 VP9 和 AV1。经过路由器的直连在 src/zy_punch.rs 和 src/zy_router.rs 里。
 
 patch(RS_QOS, "延迟不突然变高：每个控制端的线路能传多少（一）", r"""    record: bool,
     joined_at: Option<Instant>, // set by on_connection_open; the start-up guard's clock
@@ -6869,6 +6885,234 @@ mod zy_sharp;
 mod zy_smooth;
 """)
 
+patch(HBB_UDP, "直连：在自己的网络里找路由器用的接口", r"""impl FramedSocket {
+    pub async fn new<T: ToSocketAddrs>(addr: T) -> ResultType<Self> {
+""", r"""/// ZyDesk: a socket whose questions to the whole network go out on the network that `ours`, one of
+/// this computer's own addresses, belongs to. With several networks the system may pick any.
+pub fn zy_multicast_from(ours: std::net::Ipv4Addr) -> std::io::Result<UdpSocket> {
+    let socket = new_socket(SocketAddr::new(ours.into(), 0), false, 0)?;
+    socket.set_multicast_if_v4(&ours)?;
+    UdpSocket::from_std(socket.into_udp_socket())
+}
+
+impl FramedSocket {
+    pub async fn new<T: ToSocketAddrs>(addr: T) -> ResultType<Self> {
+""")
+
+patch(RS_LIB, "新文件：经过路由器的直连", r"""mod zy_link;
+mod zy_relay;
+""", r"""mod zy_link;
+mod zy_punch;
+mod zy_relay;
+mod zy_router;
+""")
+
+patch(RS_CLIENT, "主控端：UDP 直连的接口，先不固定对方的端口", r"""                                if let Some(s) = s {
+                                    allow_err!(s.connect(peer_addr).await);
+                                    udp.0 = Some(s);
+                                }
+""", r"""                                // ZyDesk: not connected yet, the other computer may come from
+                                // another port than the server has seen (zy_punch.rs).
+                                udp.0 = s;
+""")
+
+patch(RS_CLIENT, "主控端：UDP 直连改由 zy_punch 来接通", r"""        if let Some(udp_socket_nat) = udp_socket_nat {
+            direct_futures.push(
+                async move {
+                    let (conn, kcp, typ) =
+                        udp_nat_connect(udp_socket_nat, "UDP", connect_timeout).await?;
+                    Ok((conn, kcp, typ, true))
+                }
+                .boxed(),
+            );
+        }
+""", r"""        if let Some(udp_socket_nat) = udp_socket_nat {
+            let moves = crate::zy_punch::Moves {
+                ours: my_nat_type == NatType::SYMMETRIC as i32,
+                theirs: peer_nat_type == NatType::SYMMETRIC,
+            };
+            direct_futures.push(
+                async move {
+                    crate::zy_punch::call(&udp_socket_nat, peer, moves).await?;
+                    let (kcp, conn) =
+                        KcpStream::connect(udp_socket_nat, crate::zy_punch::TIME).await?;
+                    Ok((conn, Some(kcp), "UDP", true))
+                }
+                .boxed(),
+            );
+        }
+""")
+
+patch(RS_CLIENT, "主控端：直连还在试的时候，中转先等一等", r"""        let connect_futures = vec![preferred_fut, fallback_fut];
+        match select_ok(connect_futures).await {
+            Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
+            Err(e) => Err(e),
+        }
+""", r"""        // ZyDesk: the relay is ready first whenever the request for TCP ends there, so it waits a
+        // moment while the other one is still finding a direct way.
+        let calls = crate::zy_punch::calls();
+        let (conn, feedback, counts) =
+            race_transports_prefer_webrtc(preferred_fut, vec![fallback_fut], patience, |r| r.0 .1)
+                .await?;
+        Ok((conn, feedback, counts || crate::zy_punch::calls() != calls))
+""")
+
+patch(RS_CLIENT, "主控端：中转最多等多久", r"""        let preferred_fut = fut.boxed();
+""", r"""        let preferred_fut = fut.boxed();
+        let patience =
+            crate::zy_punch::patience(interface.get_lch().read().unwrap().direct_failures);
+""")
+
+patch(RS_CLIENT, "主控端：记下连着几次没能直连", r"""                    if !interface.is_force_relay() && (direct_failures == 0) != direct {
+                        let n = if direct { 0 } else { 1 };
+""", r"""                    // ZyDesk: counted, so that the relay does not wait long time and again.
+                    let n = if direct {
+                        0
+                    } else {
+                        direct_failures.saturating_add(1).clamp(1, 9)
+                    };
+                    if !interface.is_force_relay() && n != direct_failures {
+""")
+
+patch(RS_CLIENT, "主控端：请求或回答丢了，早一点再问一次（一）", r"""        'punch_attempts: for i in 1..=3 {
+""", r"""        'punch_attempts: for i in 1..=4usize {
+""")
+
+patch(RS_CLIENT, "主控端：请求或回答丢了，早一点再问一次（二）", r"""            // below timeout should not bigger than hbbs's connection timeout.
+            let attempt_deadline = Instant::now() + Duration::from_millis((i * 3000) as u64);
+""", r"""            // below timeout should not bigger than hbbs's connection timeout.
+            // ZyDesk: the server and the other computer talk over UDP, so the request or the answer
+            // can get lost. An answer takes less than a second, from another continent too.
+            let attempt_deadline =
+                Instant::now() + Duration::from_millis([1000, 3000, 5000, 8000][i - 1]);
+""")
+
+patch(RS_MEDIATOR, "被控端：路由器换端口时，UDP 直连也试", r"""        let relay_v4 = ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
+            || Config::get_nat_type() == NatType::SYMMETRIC as i32
+            || relay
+            || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
+""", r"""        // ZyDesk: over UDP there often is a direct way through these routers too (zy_punch.rs). The
+        // controlling side also asks for TCP, and that request is answered with the relay.
+        let moves = crate::zy_punch::Moves {
+            ours: Config::get_nat_type() == NatType::SYMMETRIC as i32,
+            theirs: ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC),
+        };
+        let relay_v4 = relay
+            || (ph.udp_port <= 0
+                && (moves.ours || moves.theirs || config::is_disable_tcp_listen()));
+""")
+
+patch(RS_MEDIATOR, "被控端：把路由器的情况带过去", r"""            self.punch_udp_hole(peer_addr, server, msg_punch, meta, slot_udp)
+                .await?;
+""", r"""            self.punch_udp_hole(peer_addr, moves, server, msg_punch, meta, slot_udp)
+                .await?;
+""")
+
+patch(RS_MEDIATOR, "被控端：等 UDP 直连（一）", r"""    async fn punch_udp_hole(
+        &self,
+        peer_addr: SocketAddr,
+        server: ServerPtr,
+""", r"""    async fn punch_udp_hole(
+        &self,
+        peer_addr: SocketAddr,
+        moves: crate::zy_punch::Moves,
+        server: ServerPtr,
+""")
+
+patch(RS_MEDIATOR, "被控端：等 UDP 直连（二）", r"""        udp_nat_listen(
+            socket_cloned.clone(),
+            peer_addr,
+            peer_addr,
+            server,
+""", r"""        udp_nat_listen(
+            socket_cloned.clone(),
+            peer_addr,
+            peer_addr,
+            Some(moves),
+            server,
+""")
+
+patch(RS_MEDIATOR, "被控端：等 IPv6 直连，和以前一样", r"""                udp_nat_listen(
+                    socket.clone(),
+                    peer_addr_v6,
+                    peer_addr_v4,
+                    server,
+""", r"""                udp_nat_listen(
+                    socket.clone(),
+                    peer_addr_v6,
+                    peer_addr_v4,
+                    None,
+                    server,
+""")
+
+patch(RS_MEDIATOR, "被控端：等 UDP 直连（三）", r"""    peer_addr: SocketAddr,
+    peer_addr_v4: SocketAddr,
+    server: ServerPtr,
+    mut meta: ConnectionMeta,
+    slot: PunchSlot,
+) -> ResultType<()> {
+    let tm = Instant::now();
+    let socket_cloned = socket.clone();
+    let func = async {
+        socket.connect(peer_addr).await?;
+        let init_packet = crate::punch_udp(socket.clone(), true).await?;
+""", r"""    peer_addr: SocketAddr,
+    peer_addr_v4: SocketAddr,
+    moves: Option<crate::zy_punch::Moves>,
+    server: ServerPtr,
+    mut meta: ConnectionMeta,
+    slot: PunchSlot,
+) -> ResultType<()> {
+    let tm = Instant::now();
+    let socket_cloned = socket.clone();
+    let func = async {
+        let init_packet = if let Some(moves) = moves {
+            crate::zy_punch::listen(&socket, peer_addr, moves).await?
+        } else {
+            socket.connect(peer_addr).await?;
+            crate::punch_udp(socket.clone(), true).await?
+        };
+""")
+
+
+# ---------------------------------------------------------------- 9l. 连接质量面板（版本 18）
+patch(OVERLAY, "连接质量面板：文字跟随界面语言（一）", r"""                      _row("Speed", qualityMonitorModel.data.speed ?? '-'),
+                      _row("FPS", qualityMonitorModel.data.fps ?? '-'),
+                      // let delay be 0 if fps is 0
+                      _row(
+                          "Delay",
+""", r"""                      _row(translate("Speed"),
+                          qualityMonitorModel.data.speed ?? '-'),
+                      _row(translate("FPS"), qualityMonitorModel.data.fps ?? '-'),
+                      // let delay be 0 if fps is 0
+                      _row(
+                          translate("Delay"),
+""")
+
+patch(OVERLAY, "连接质量面板：文字跟随界面语言（二），加一行连接方式", r"""                      _row("Target Bitrate",
+                          "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
+                      _row(
+                          "Codec", qualityMonitorModel.data.codecFormat ?? '-'),
+                      _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
+""", r"""                      _row(translate("Target Bitrate"),
+                          "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
+                      _row(translate("Codec"),
+                          qualityMonitorModel.data.codecFormat ?? '-'),
+                      _row(translate("Chroma"),
+                          qualityMonitorModel.data.chroma ?? '-'),
+                      // ZyDesk: the same as the icon on the tab.
+                      if (qualityMonitorModel.parent.target?.ffiModel.direct !=
+                          null)
+                        _row(
+                            translate("Connection type"),
+                            translate(
+                                qualityMonitorModel.parent.target?.ffiModel
+                                            .direct ==
+                                        true
+                                    ? "Direct"
+                                    : "Relayed")),
+""")
+
 
 # ---------------------------------------------------------------- 10. 中文翻译
 
@@ -6951,6 +7195,12 @@ CN_NEW = [
     ("Official website", "官方网站"),
     ("RDP", "远程桌面连接 (RDP)"),
     ("Token", "令牌 (Token)"),
+    ("Delay", "延迟"),
+    ("Target Bitrate", "目标码率"),
+    ("Chroma", "色度"),
+    ("Connection type", "连接方式"),
+    ("Direct", "直连"),
+    ("Relayed", "中继"),
 ]
 
 # 官方已有的中文说法，换成行业里通用的叫法：（英文原文，官方的中文，新的中文）
@@ -9504,6 +9754,732 @@ impl Drop for LinkStream {
     fn drop(&mut self) {
         self.link.lock().closing = true;
         self.link.changed.notify_one();
+    }
+}
+''',
+    "src/zy_punch.rs": r'''//! ZyDesk: finds the way between two computers that both sit behind a router, over UDP.
+//!
+//! Each side knows the address and port the server has seen for the other one, and sends to it until
+//! something comes back. That is all it takes where both routers keep the outside port of a socket.
+//! Many routers of companies do not: every destination gets a port of its own, so what the server
+//! has seen is not what the other computer is going to see. Then
+//!  - whatever comes from the other computer's address counts, whichever port it comes from, and is
+//!    answered to that port,
+//!  - the ports next to the one the server has seen are tried too, because many of these routers
+//!    simply take the next free one,
+//!  - and the router on the side that keeps its port is asked to let the connection in
+//!    (zy_router.rs).
+//! Whoever gets through this way still has to prove who he is, just as over the relay.
+
+use crate::zy_router;
+use hbb_common::{
+    bail,
+    bytes::BytesMut,
+    log, rand,
+    tokio::{
+        self,
+        net::UdpSocket,
+        time::{sleep, sleep_until, Duration, Instant},
+    },
+    ResultType,
+};
+use std::{
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
+};
+
+/// The two kinds of packets, the same as punch_udp in common.rs uses: a question with a number
+/// nobody else knows, and the answer with that number.
+const QUESTION: [u8; 4] = *b"RDP?";
+const ANSWER: [u8; 4] = *b"RDP!";
+/// Both sides start within one round trip of each other; what has not worked by then never will.
+pub const TIME: Duration = Duration::from_secs(3);
+const FIRST_PAUSE: Duration = Duration::from_millis(20);
+const LONGEST_PAUSE: Duration = Duration::from_millis(200);
+/// The port the server has seen gets this much time before its neighbors are tried.
+const NEIGHBORS_AFTER: Duration = Duration::from_millis(120);
+/// Where both routers seem to keep their ports, help is only needed if that turns out to be wrong.
+const HELP_AFTER: Duration = Duration::from_millis(600);
+const NEIGHBORS: u16 = 64;
+/// A single packet can get lost, so each of them is tried twice.
+const ROUNDS: u16 = 2;
+const NEIGHBORS_PAUSE: Duration = Duration::from_millis(4);
+/// A router keeps a connection that stands even after the port is closed again.
+const CLOSE_AFTER: Duration = Duration::from_secs(15);
+
+/// How many times a direct way was looked for from this program.
+static CALLS: AtomicU32 = AtomicU32::new(0);
+
+pub fn calls() -> u32 {
+    CALLS.load(Ordering::Relaxed)
+}
+
+/// Which of the two routers gives every destination a port of its own, as far as is known.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Moves {
+    pub ours: bool,
+    pub theirs: bool,
+}
+
+/// How long a relay that is ready waits for a direct connection that is still being tried.
+/// `failures`: how many times in a row there was none with this computer.
+pub fn patience(failures: i32) -> u64 {
+    if failures < 3 {
+        1800
+    } else {
+        700
+    }
+}
+
+/// The controlling side: returns once the other computer has answered. The socket is connected to it.
+pub async fn call(socket: &Arc<UdpSocket>, peer: SocketAddr, moves: Moves) -> ResultType<()> {
+    CALLS.fetch_add(1, Ordering::Relaxed);
+    meet(socket, peer, moves, false).await.map(|_| ())
+}
+
+/// The controlled side: returns the first packet of the connection. The socket is connected to
+/// where it came from.
+pub async fn listen(socket: &Arc<UdpSocket>, peer: SocketAddr, moves: Moves) -> ResultType<Option<BytesMut>> {
+    meet(socket, peer, moves, true).await
+}
+
+fn packet(kind: &[u8; 4], number: u64) -> [u8; 12] {
+    let mut p = [0u8; 12];
+    p[..4].copy_from_slice(kind);
+    p[4..].copy_from_slice(&number.to_le_bytes());
+    p
+}
+
+fn number(p: &[u8], kind: &[u8; 4]) -> Option<u64> {
+    if p.len() != 12 || p[..4] != kind[..] {
+        return None;
+    }
+    p[4..].try_into().ok().map(u64::from_le_bytes)
+}
+
+async fn meet(socket: &Arc<UdpSocket>, peer: SocketAddr, moves: Moves, listen: bool) -> ResultType<Option<BytesMut>> {
+    let ours: u64 = rand::random();
+    let question = packet(&QUESTION, ours);
+    let mut data = [0u8; 1500];
+    // The server's answers to the port test may still be waiting.
+    while socket.try_recv_from(&mut data).is_ok() {}
+
+    let began = Instant::now();
+    let until = began + TIME;
+    let mut to = vec![peer];
+    let mut pause = FIRST_PAUSE;
+    let mut next = began;
+    let (mut asked, mut heard, mut errors) = (0u32, 0u32, 0u32);
+
+    // Help is of use on the side whose router keeps the port, because there the other side knows
+    // where to send to.
+    let help = if moves.ours {
+        None
+    } else {
+        Some(began + if moves.theirs { Duration::ZERO } else { HELP_AFTER })
+    };
+    let mut neighbor = 0u16;
+    let mut next_neighbor = help.map(|t| t + NEIGHBORS_AFTER);
+    let port = socket.local_addr()?.port();
+    let door = async {
+        match help {
+            Some(t) => {
+                sleep_until(t).await;
+                zy_router::open(peer, port).await
+            }
+            None => None,
+        }
+    };
+    tokio::pin!(door);
+    let mut waiting_for_door = true;
+    let mut open = None;
+
+    let first = loop {
+        tokio::select! {
+            _ = sleep_until(until) => {
+                bail!(
+                    "no direct way over UDP: {asked} questions, {heard} from the other side, {errors} errors, router {}, {moves:?}",
+                    if open.is_some() { "open" } else { "not open" }
+                );
+            }
+            _ = sleep_until(next) => {
+                for a in &to {
+                    socket.send_to(&question, *a).await.ok();
+                }
+                asked += 1;
+                next = Instant::now() + pause;
+                pause = LONGEST_PAUSE.min(pause.mul_f32(1.5));
+            }
+            _ = sleep_until(next_neighbor.unwrap_or(until)), if next_neighbor.is_some() => {
+                if let Some(port) = peer.port().checked_add(neighbor % NEIGHBORS + 1) {
+                    socket.send_to(&question, SocketAddr::new(peer.ip(), port)).await.ok();
+                }
+                neighbor += 1;
+                next_neighbor = (neighbor < NEIGHBORS * ROUNDS).then(|| Instant::now() + NEIGHBORS_PAUSE);
+            }
+            opened = &mut door, if waiting_for_door => {
+                waiting_for_door = false;
+                open = opened;
+            }
+            got = socket.recv_from(&mut data) => match got {
+                Err(_) => {
+                    // "Nobody listens on that port" is to be expected here, and Windows reports it
+                    // for every single packet that was sent to one.
+                    errors += 1;
+                    if errors > 200 {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                }
+                // Another computer, or the server once more.
+                Ok((_, from)) if from.ip() != peer.ip() => {}
+                Ok((n, from)) => {
+                    let p = &data[..n];
+                    if number(p, &ANSWER) == Some(ours) {
+                        if !listen {
+                            break (from, None);
+                        }
+                    } else if let Some(theirs) = number(p, &QUESTION) {
+                        heard += 1;
+                        socket.send_to(&packet(&ANSWER, theirs), from).await.ok();
+                        if !to.contains(&from) && to.len() < 4 {
+                            to.push(from);
+                            socket.send_to(&question, from).await.ok();
+                        }
+                    } else if n > 12 && listen {
+                        break (from, Some(BytesMut::from(p)));
+                    }
+                }
+            }
+        }
+    };
+    let (from, first) = first;
+    socket.connect(from).await?;
+    log::info!(
+        "direct way over UDP found in {:?}{}{}",
+        began.elapsed(),
+        if from == peer { "" } else { ", from another port" },
+        if open.is_some() { ", router open" } else { "" }
+    );
+    if let Some(open) = open {
+        tokio::spawn(async move {
+            sleep(CLOSE_AFTER).await;
+            drop(open);
+        });
+    }
+    Ok(first)
+}
+''',
+    "src/zy_router.rs": r'''//! ZyDesk: asks the router at home to let a connection in (UPnP).
+//!
+//! Some routers, mostly those of companies, give every destination an outside port of its own. Nobody
+//! can say beforehand from which port the packets of a computer behind such a router are going to
+//! come, and the router of the other computer throws them away. So that other router is asked to
+//! keep one port open for the short time in which the connection is made. Nearly every router for
+//! homes can do that; games and telephone programs have been using it for twenty years.
+//!
+//! Often there are two of them, one behind the other: the box of the carrier and a router of one's
+//! own. Then the second one has to open the port too, for the first one.
+//!
+//! Only routers in the own networks are asked, only for the port of the connection that is being
+//! made, and the port is closed again as soon as the connection stands or has failed.
+
+use hbb_common::{
+    lazy_static::lazy_static,
+    log,
+    tokio::{
+        self,
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpStream, UdpSocket},
+        time::{sleep_until, timeout, Duration, Instant},
+    },
+};
+use std::{
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::Mutex,
+};
+
+/// Where every router that can do this listens.
+const EVERYONE: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
+/// What to ask for. Not every router answers to all of them.
+const KINDS: [&str; 4] = [
+    "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+    "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
+    "urn:schemas-upnp-org:service:WANIPConnection:1",
+    "urn:schemas-upnp-org:service:WANPPPConnection:1",
+];
+/// Routers answer within a second, that is what "MX: 1" asks of them.
+const SEARCH: Duration = Duration::from_millis(1600);
+const ASK_AGAIN: Duration = Duration::from_millis(300);
+/// The router behind the first one is asked by its address, and nearly always answers at once.
+const SEARCH_NEXT: Duration = Duration::from_millis(1300);
+const MOST_ROUTERS: usize = 3;
+const ANSWER: Duration = Duration::from_secs(2);
+/// No honest answer is longer than this.
+const MOST_BYTES: usize = 128 * 1024;
+/// For how long the routers that were found are asked directly, without searching; and for how long
+/// if there seems to be another one that did not answer.
+const KNOWN_FOR: Duration = Duration::from_secs(3600);
+const HALF_KNOWN_FOR: Duration = Duration::from_secs(300);
+/// The router closes the port by itself after this many seconds, should the program not get to it.
+const LEASE: u32 = 120;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Router {
+    /// Whom it lets in: this computer's address in its network, or that of the router before it.
+    ours: Ipv4Addr,
+    at: SocketAddrV4,
+    /// Kind and path of what can be asked to open a port. A router that dials in has one for each
+    /// way of being connected, and only one of them works.
+    services: Vec<(String, String)>,
+}
+
+lazy_static! {
+    /// The routers that were found last, the nearest first, this computer's address then, and until
+    /// when that holds.
+    static ref KNOWN: Mutex<Option<(Ipv4Addr, Vec<Router>, Instant)>> = Default::default();
+}
+
+/// An open port. Closed again when this is dropped.
+pub struct Opening {
+    routers: Vec<Router>,
+    port: u16,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        let (routers, port) = (std::mem::take(&mut self.routers), self.port);
+        if routers.is_empty() {
+            return;
+        }
+        // On its own, because the session and everything that runs for it may be ending right now.
+        std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                rt.block_on(async {
+                    for router in routers.iter().rev() {
+                        close(router, port).await;
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// Opens UDP `port` on the router for this computer, and on the one behind it if there is one.
+/// `None` when there is no router that can.
+pub async fn open(toward: SocketAddr, port: u16) -> Option<Opening> {
+    let ours = our_address(toward).await?;
+    if !ours.is_private() {
+        return None;
+    }
+    let began = Instant::now();
+    let mut opening = Opening {
+        routers: Vec::new(),
+        port,
+    };
+    let known = KNOWN.lock().unwrap().clone();
+    if let Some((then, routers, until)) = known {
+        if then == ours && began < until {
+            let n = routers.len();
+            for router in routers {
+                match open_on(router, port).await {
+                    Some(router) => opening.routers.push(router),
+                    None => break,
+                }
+            }
+            let done = opening.routers.len();
+            if done < n {
+                // Something has changed: search again, now or the next time.
+                *KNOWN.lock().unwrap() = None;
+            }
+            if done > 0 {
+                log::info!("router: {done} of {n} asked, port open, {:?} used", began.elapsed());
+                return Some(opening);
+            }
+        }
+    }
+    let mut client = ours;
+    let mut next = None;
+    while opening.routers.len() < MOST_ROUTERS {
+        let socket = match hbb_common::udp::zy_multicast_from(ours) {
+            Ok(socket) => socket,
+            Err(err) => {
+                log::debug!("router: no search from this network: {err}");
+                break;
+            }
+        };
+        // Some answer from another port than they were asked on, which the routers in between would
+        // not let in. So these open the port of the question too, until there is an answer.
+        let mut question = Opening {
+            routers: Vec::new(),
+            port: socket.local_addr().ok()?.port(),
+        };
+        for router in &opening.routers {
+            if let Some(router) = open_on(router.clone(), question.port).await {
+                question.routers.push(router);
+            }
+        }
+        let Some(router) = find(&socket, client, next).await else {
+            break;
+        };
+        let Some(router) = open_on(router, port).await else {
+            log::info!("router: found, but it opens no ports");
+            break;
+        };
+        let outside = outside(&router).await;
+        opening.routers.push(router);
+        match outside {
+            // Its own outside address is one of a private network, so there is another router.
+            Some(address) if address.is_private() && address != client => {
+                client = address;
+                next = Some(address);
+            }
+            _ => {
+                next = None;
+                break;
+            }
+        }
+    }
+    let n = opening.routers.len();
+    if n == 0 {
+        return None;
+    }
+    let all = next.is_none() || n == MOST_ROUTERS;
+    let until = Instant::now() + if all { KNOWN_FOR } else { HALF_KNOWN_FOR };
+    *KNOWN.lock().unwrap() = Some((ours, opening.routers.clone(), until));
+    log::info!("router: {n} found, port open, {:?} used", began.elapsed());
+    Some(opening)
+}
+
+/// This computer's address on the way to `toward`. Nothing is sent.
+async fn our_address(toward: SocketAddr) -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
+    socket.connect(toward).await.ok()?;
+    match socket.local_addr().ok()? {
+        SocketAddr::V4(a) => Some(*a.ip()),
+        _ => None,
+    }
+}
+
+/// The router with the service that did it, once the port is open.
+async fn open_on(mut router: Router, port: u16) -> Option<Router> {
+    for i in 0..router.services.len() {
+        let (kind, path) = router.services[i].clone();
+        for lease in [LEASE, 0] {
+            // Some routers know only ports that stay open until they are closed.
+            let wish = format!(
+                "<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort>\
+                 <NewProtocol>UDP</NewProtocol><NewInternalPort>{port}</NewInternalPort>\
+                 <NewInternalClient>{}</NewInternalClient><NewEnabled>1</NewEnabled>\
+                 <NewPortMappingDescription>ZyDesk</NewPortMappingDescription>\
+                 <NewLeaseDuration>{lease}</NewLeaseDuration>",
+                router.ours
+            );
+            match ask(router.at, &path, &kind, "AddPortMapping", &wish).await {
+                Some((200, _)) => {
+                    router.services.swap(0, i);
+                    router.services.truncate(1);
+                    return Some(router);
+                }
+                Some((_, answer)) => log::debug!(
+                    "router: port not opened, error {}",
+                    between(&answer, "errorCode").unwrap_or("?")
+                ),
+                // It does not answer; asking for the same with other words will not help.
+                None => break,
+            }
+        }
+    }
+    None
+}
+
+async fn close(router: &Router, port: u16) {
+    if let Some((kind, path)) = router.services.first() {
+        let wish = format!(
+            "<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort>\
+             <NewProtocol>UDP</NewProtocol>"
+        );
+        ask(router.at, path, kind, "DeletePortMapping", &wish).await;
+    }
+}
+
+/// The router's outside address.
+async fn outside(router: &Router) -> Option<Ipv4Addr> {
+    let (kind, path) = router.services.first()?;
+    let (200, answer) = ask(router.at, path, kind, "GetExternalIPAddress", "").await? else {
+        return None;
+    };
+    between(&answer, "NewExternalIPAddress")?.parse().ok()
+}
+
+/// Searches for a router that opens ports for `client`: in the own network, or, with `next`, the
+/// outside address of a router, in the network that one is in. The router there nearly always has
+/// the first address, or else the last one.
+async fn find(socket: &UdpSocket, client: Ipv4Addr, next: Option<Ipv4Addr>) -> Option<Router> {
+    let whom: Vec<SocketAddrV4> = match next {
+        None => vec![EVERYONE],
+        Some(address) => {
+            let [a, b, c, _] = address.octets();
+            [1, 254]
+                .iter()
+                .map(|d| Ipv4Addr::new(a, b, c, *d))
+                .filter(|router| *router != address)
+                .map(|router| SocketAddrV4::new(router, EVERYONE.port()))
+                .collect()
+        }
+    };
+    let until = Instant::now() + if next.is_some() { SEARCH_NEXT } else { SEARCH };
+    let mut again = Some(Instant::now() + ASK_AGAIN);
+    search(socket, &whom).await;
+    let mut seen: Vec<String> = Vec::new();
+    let mut data = [0u8; 2048];
+    loop {
+        tokio::select! {
+            _ = sleep_until(until) => return None,
+            _ = sleep_until(again.unwrap_or(until)), if again.is_some() => {
+                again = None;
+                search(socket, &whom).await;
+            }
+            got = socket.recv_from(&mut data) => {
+                let Ok((n, SocketAddr::V4(from))) = got else {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                };
+                if next.is_some() && !whom.iter().any(|w| w.ip() == from.ip()) {
+                    continue;
+                }
+                let answer = String::from_utf8_lossy(&data[..n]).into_owned();
+                let Some(location) = header(&answer, "location") else {
+                    continue;
+                };
+                if seen.len() >= 8 || seen.iter().any(|s| s == location) {
+                    continue;
+                }
+                seen.push(location.to_owned());
+                if let Some((at, path)) = address(location, *from.ip()) {
+                    if let Some(router) = describe(client, at, &path).await {
+                        return Some(router);
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn search(socket: &UdpSocket, whom: &[SocketAddrV4]) {
+    for to in whom {
+        for kind in KINDS {
+            let question = format!(
+                "M-SEARCH * HTTP/1.1\r\nHOST: {to}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {kind}\r\n\r\n"
+            );
+            socket.send_to(question.as_bytes(), to).await.ok();
+        }
+    }
+}
+
+/// Host, port and path of an address like `http://192.168.1.1:5000/desc.xml`, but only when it
+/// leads to `from`: whoever answers is asked, and nobody else.
+fn address(url: &str, from: Ipv4Addr) -> Option<(SocketAddrV4, String)> {
+    let head = url.get(..7)?;
+    if !head.eq_ignore_ascii_case("http://") || !from.is_private() {
+        return None;
+    }
+    let rest = &url[7..];
+    let cut = rest.find('/').unwrap_or(rest.len());
+    let at: SocketAddrV4 = if rest[..cut].contains(':') {
+        rest[..cut].parse().ok()?
+    } else {
+        SocketAddrV4::new(rest[..cut].parse().ok()?, 80)
+    };
+    if *at.ip() != from || !fine_path(&rest[cut..]) {
+        return None;
+    }
+    Some((at, if cut < rest.len() { rest[cut..].to_owned() } else { "/".to_owned() }))
+}
+
+fn fine_path(path: &str) -> bool {
+    path.len() < 1024 && path.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Reads what the router says about itself.
+async fn describe(ours: Ipv4Addr, at: SocketAddrV4, path: &str) -> Option<Router> {
+    let question = format!("GET {path} HTTP/1.1\r\nHost: {at}\r\nConnection: close\r\n\r\n");
+    let (200, text) = http(at, &question).await? else {
+        return None;
+    };
+    let (base, folder) = match between(&text, "URLBase").and_then(|b| address(b, *at.ip())) {
+        Some((base, path)) => (base, path),
+        None => (at, path.to_owned()),
+    };
+    let folder = &folder[..folder.rfind('/')? + 1];
+    let mut services = Vec::new();
+    for service in text.split("<service>").skip(1) {
+        let (Some(kind), Some(way)) = (between(service, "serviceType"), between(service, "controlURL")) else {
+            continue;
+        };
+        let known = kind.contains(":service:WANIPConnection:") || kind.contains(":service:WANPPPConnection:");
+        if !known || !fine_path(kind) || kind.contains(['"', '<', '&']) || services.len() >= 6 {
+            continue;
+        }
+        let mut ways = Vec::new();
+        if way.contains("://") {
+            // On another port it would need an address of its own; no router does that.
+            if let Some((there, path)) = address(way, *at.ip()) {
+                if there == base {
+                    ways.push(path);
+                }
+            }
+        } else {
+            // Without a slash in front it belongs to the folder of the description, but most
+            // programs, and so most routers, take it to start at the top.
+            ways.push(format!("/{}", way.trim_start_matches('/')));
+            if !way.starts_with('/') && folder != "/" {
+                ways.push(format!("{folder}{way}"));
+            }
+        }
+        for way in ways {
+            if fine_path(&way) {
+                services.push((kind.to_owned(), way));
+            }
+        }
+    }
+    if services.is_empty() {
+        return None;
+    }
+    Some(Router { ours, at: base, services })
+}
+
+/// Status and text of the answer to one of the router's own commands.
+async fn ask(at: SocketAddrV4, path: &str, kind: &str, command: &str, wish: &str) -> Option<(u16, String)> {
+    let body = format!(
+        "<?xml version=\"1.0\"?>\r\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
+         s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:{command} \
+         xmlns:u=\"{kind}\">{wish}</u:{command}></s:Body></s:Envelope>\r\n"
+    );
+    let question = format!(
+        "POST {path} HTTP/1.1\r\nHost: {at}\r\nConnection: close\r\nContent-Type: text/xml; charset=\"utf-8\"\r\n\
+         SOAPAction: \"{kind}#{command}\"\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    http(at, &question).await
+}
+
+async fn http(at: SocketAddrV4, question: &str) -> Option<(u16, String)> {
+    timeout(ANSWER, async {
+        let mut tcp = TcpStream::connect(at).await.ok()?;
+        tcp.write_all(question.as_bytes()).await.ok()?;
+        let mut all = Vec::new();
+        let mut part = [0u8; 4096];
+        loop {
+            let n = tcp.read(&mut part).await.unwrap_or(0);
+            all.extend_from_slice(&part[..n]);
+            let answer = answer(&all, n == 0);
+            if answer.is_some() || n == 0 || all.len() > MOST_BYTES {
+                return answer;
+            }
+        }
+    })
+    .await
+    .ok()?
+}
+
+/// Status and text, once everything is there. `ended`: nothing more is going to come.
+fn answer(all: &[u8], ended: bool) -> Option<(u16, String)> {
+    let cut = all.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&all[..cut]).into_owned();
+    let status = head.split_whitespace().nth(1)?.parse().ok()?;
+    let body = &all[cut + 4..];
+    let text = |b: &[u8]| Some((status, String::from_utf8_lossy(b).into_owned()));
+    if header(&head, "transfer-encoding").map_or(false, |v| v.to_ascii_lowercase().contains("chunked")) {
+        let mut whole = Vec::new();
+        let mut rest = body;
+        loop {
+            let line = rest.windows(2).position(|w| w == b"\r\n");
+            let size = line.and_then(|l| {
+                let size = std::str::from_utf8(&rest[..l]).ok()?;
+                usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()
+            });
+            match (line, size) {
+                (Some(_), Some(0)) => return text(&whole),
+                (Some(l), Some(size)) if size <= MOST_BYTES && rest.len() >= l + 2 + size + 2 => {
+                    whole.extend_from_slice(&rest[l + 2..l + 2 + size]);
+                    rest = &rest[l + 4 + size..];
+                }
+                _ => return if ended { text(&whole) } else { None },
+            }
+        }
+    }
+    match header(&head, "content-length").and_then(|v| v.parse::<usize>().ok()) {
+        Some(size) if body.len() >= size => text(&body[..size]),
+        _ if ended => text(body),
+        _ => None,
+    }
+}
+
+/// The value of a line like `Name: value`.
+fn header<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+fn between<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&format!("</{tag}>"))?;
+    Some(text[start..start + end].trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOME: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 1);
+
+    #[test]
+    fn only_the_router_that_answered_is_asked() {
+        let fine = |url| address(url, HOME).map(|(at, path)| (at.port(), path));
+        assert_eq!(fine("http://192.168.1.1:5000/desc.xml"), Some((5000, "/desc.xml".to_owned())));
+        assert_eq!(fine("HTTP://192.168.1.1/a/b.xml"), Some((80, "/a/b.xml".to_owned())));
+        assert_eq!(fine("http://192.168.1.1:49152"), Some((49152, "/".to_owned())));
+        for bad in ["http://192.168.1.2:5000/desc.xml", "http://example.com/desc.xml", "https://192.168.1.1/x", "http://192.168.1.1:5000/a b",
+                    "http://192.168.1.1:99999/x", "http://", "ftp://192.168.1.1/x", "http://192.168.1.1:5000/a\r\nX: y", "", "http://é"] {
+            assert_eq!(fine(bad), None, "{bad}");
+        }
+        assert!(address("http://8.8.8.8:80/x", Ipv4Addr::new(8, 8, 8, 8)).is_none());
+    }
+
+    #[test]
+    fn answers_are_read_whole_or_not_at_all() {
+        let long = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        for n in 0..long.len() {
+            assert_eq!(answer(&long[..n], false), None, "{n}");
+        }
+        assert_eq!(answer(long, false), Some((200, "hello".to_owned())));
+        let parts = b"HTTP/1.1 500 Error\r\nTransfer-Encoding: Chunked\r\n\r\n3\r\nabc\r\nA;x=y\r\n0123456789\r\n0\r\n\r\n";
+        for n in 0..parts.len() - 2 {
+            assert_eq!(answer(&parts[..n], false), None, "{n}");
+        }
+        assert_eq!(answer(parts, false), Some((500, "abc0123456789".to_owned())));
+        assert_eq!(answer(b"HTTP/1.0 200 OK\r\n\r\nno length", false), None);
+        assert_eq!(answer(b"HTTP/1.0 200 OK\r\n\r\nno length", true), Some((200, "no length".to_owned())));
+        assert_eq!(answer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nx", true), Some((200, String::new())));
+        assert_eq!(answer(b"nonsense", true), None);
+    }
+
+    #[test]
+    fn headers_and_tags() {
+        let text = "HTTP/1.1 200 OK\r\nCache-Control: max-age=120\r\nLOCATION:http://192.168.1.1:80/x\r\n";
+        assert_eq!(header(text, "location"), Some("http://192.168.1.1:80/x"));
+        assert_eq!(header(text, "server"), None);
+        assert_eq!(between("<a> 1 </a>", "a"), Some("1"));
+        assert_eq!(between("<a>1", "a"), None);
     }
 }
 ''',
