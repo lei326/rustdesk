@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 服务器程序改动脚本（版本 3）。
+"""ZyDesk 服务器程序改动脚本（版本 4）。
 
 放在仓库的 .github/workflows/ 目录里，由 my-windows-build.yml 的“编译服务器程序”那一步自动调用：
 先取官方开源版服务器（rustdesk/rustdesk-server）的一个固定版本（下面的 BASE），用本脚本改几处代码，再编译。
@@ -18,6 +18,21 @@
   （版本 3）延迟偶尔跳高一两百毫秒：以前隔十来秒就要重新量一次线路的往返时间，量的 0.2 秒里只用
   一半的速度；停顿之后只有几张小画面时，还会以为线路变慢了，接着来的大画面就传得慢。现在最近
   量到过差不多的值就不用重新量，停顿之后的头几个数据包也不拿来算线路有多快。
+  （版本 4）租来的服务器，出口带宽大多是“超过就丢”的：超出所买带宽（比如 3 Mbps）的数据包，云平台
+  直接丢掉，不让它排队等。以前是靠“变慢了没有”来判断线路满没满，这种线路满了也不变慢，于是
+  丢了就补发、补发的又被丢，画面一顿一顿，鼠标键盘也跟着慢，两个远程同时进行时尤其明显。
+  现在服务器从丢包的规律里认出这种线路，量出它到底放行多少：先只发放行得了的量，看丢包是不是
+  没了；再多发一点，看丢包是不是马上回来。之后所有连接合起来不超过这个量，几个远程同时进行就
+  平分，发得少的（鼠标键盘、小画面）不用等。刚才没用掉的额度可以一下子用掉（云平台本来就允许），
+  所以平时一张大画面还是立刻发完。认准以后丢的包都是超速才丢的，就不再多发修复包去添堵。
+  不是这种线路的（会排队的、偶尔断一下的）认不成这种线路，照原来的办法发。会随机丢包的线路
+  （丢起来一连丢好几个，两次之间有很长一段一个不丢）偶尔会碰巧通过上面两步，所以认定以后的头
+  几秒算“试用”：一出现这种线路解释不了的丢包，就立刻放弃；没有证实过的上限，也从不按丢包往下调。
+  隔一阵会试着多发一点，带宽升级了能跟上。
+  日志里会有这样的行：“a good part is lost … trying … kB/s”（开始试）、
+  “… taken to drop what is over … kB/s”（暂定）、“the line drops what is over … kB/s”（确认）、
+  “… no longer held to … kB/s”（放弃）。
+  只有服务器这样做；电脑端发数据的办法没有变。
   传输格式没有变，新旧版本的软件都能连。
 
 二、注册服务器（hbbs）：帮两台电脑“直连”（数据不经过服务器）
@@ -43,7 +58,7 @@ import os
 import re
 import sys
 
-SERVER_VERSION = "3"
+SERVER_VERSION = "4"
 
 # 官方开源版服务器的固定版本（2026-12-05 的提交，版本号 1.1.17）。
 # 编译文件从这里读取，换版本时只改这一处（换了以后要重新核对下面的每一处改动）。
@@ -394,6 +409,8 @@ NEW_FILES = {
 //!
 //! - the amount on the way and the pace follow what the line really delivers, so that a narrow
 //!   line is filled but not flooded and the program is held back before seconds of pictures pile up;
+//! - a line that drops whatever is over a certain rate, as the lines of rented servers do, gets no
+//!   slower when it is full, so there the losses tell how much it lets through (see `Limit`);
 //! - a packet counts as lost once packets sent clearly later have arrived, not after a fixed wait,
 //!   so that a line that merely became slower is not loaded with everything twice;
 //! - repair packets come along with the data, from which the other end rebuilds what was lost
@@ -435,7 +452,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
     },
     task::{Context, Poll, Waker},
@@ -524,6 +541,168 @@ const SILENCE: Duration = Duration::from_secs(10);
 const REPORT_TO_LOG: Duration = Duration::from_secs(60);
 /// How long a stream that was let go may take to deliver what was written to it.
 const LINGER: Duration = Duration::from_secs(5);
+/// For `Limit`: the packets sent within this time are looked at, or within some round trips if
+/// that is longer, and no more often than this.
+const LIMIT_WINDOW: Duration = Duration::from_millis(300);
+const LIMIT_EVERY: Duration = Duration::from_millis(40);
+/// A limit is suspected if of at least so many packets so many are lost, this share of them, over
+/// this time or more; and to tell its rate, so many must have arrived in between.
+const LIMIT_PACKETS: usize = 50;
+const LIMIT_LOST: usize = 10;
+const LIMIT_SHARE: f64 = 0.12;
+const LIMIT_SPAN: Duration = Duration::from_millis(60);
+const LIMIT_BETWEEN: usize = 8;
+/// How well the losses must fit such a line (see `Limit::fits`) to count for one. Connections
+/// of other programs that share the line get in the way, so the fit cannot be asked to be very
+/// good; and a line that loses by chance fits as well now and then, though hardly ever as well
+/// as the second figure. So each look at heavy losses counts one for or against, a very good
+/// fit two, up to this many: see `Limit::weigh`.
+const LIMIT_MAYBE: f64 = 0.4;
+const LIMIT_SURELY: f64 = 0.7;
+const LIMIT_CREDIT: i32 = 3;
+/// And it takes this many more for than against before it is tried whether sending less helps:
+/// the try costs a moment at a lower rate, which is a pity on a line that loses by chance.
+const LIMIT_CREDIT_TRY: i32 = 3;
+/// Unless this share is lost and the fit is a very good one: that is what it looks like when
+/// far more is sent than such a line lets through, and then every moment counts.
+const LIMIT_FLOOD: f64 = 0.5;
+/// When sending less made the losses go away, this many times as much is sent for a moment, and
+/// then again as much more: on such a line the losses are back as soon as it has let through
+/// what it makes up for after a pause, and they stay: at least this share of all that is sent
+/// from the first lost packet on, looked at after so many packets, with this many arriving
+/// between the first lost one and the last. A burst of losses that a line loses by chance is
+/// over after a few packets. If they are not back although more than this many seconds' worth
+/// of the rate went out on top of it, the losses before had another reason, an outage for
+/// instance. And if some were lost in one step and this many times as much gets through in a
+/// later one, they were not lost to a rate: by chance, then.
+const LIMIT_ABOVE: f64 = 1.5;
+const LIMIT_ABOVE_LOST: f64 = 0.15;
+const LIMIT_ABOVE_PACKETS: usize = 120;
+const LIMIT_ABOVE_BETWEEN: usize = 20;
+const LIMIT_ABOVE_TIMES: u32 = 6;
+const LIMIT_MADE_UP: f64 = 2.0;
+const LIMIT_MORE: f64 = 1.2;
+const LIMIT_ABOVE_AGAIN: Duration = Duration::from_secs(4);
+/// That only tells something if the rate was used to this part while the losses went away:
+/// otherwise the line has made up for the pause, and lets more through for a while. Then the
+/// rate is taken as it is for the time being, and more is tried as soon as it is used to the
+/// full. If it has held something back for the second figure, all in all, without ever having
+/// shown that more than that is lost, it is dropped: a rate that is none must not stand in the
+/// way. On a line that has such a rate, most is lost again as soon as it is dropped, and it is
+/// found again within the third figure: each time that happens it is kept four times as long.
+const LIMIT_USED: f64 = 0.85;
+const LIMIT_UNPROVEN: Duration = Duration::from_secs(5);
+const LIMIT_FOUND_AGAIN: Duration = Duration::from_secs(20);
+/// Losses at a rate that was fine before, which such a line does not explain: after so many
+/// looks in a row they are what the line loses anyway; or the end of a rate that has never
+/// shown where too much begins.
+const LIMIT_UNEXPLAINED: u32 = 3;
+/// After so many looks in a row without losses, a rate that has shown that counts as found.
+/// Until a rate has had that many, whether it has shown that or not, it is on trial: one look
+/// that finds losses such a line does not explain is the end of it. A line that loses by
+/// chance does so within a second or two, whatever luck led to the rate.
+const LIMIT_CALM: u32 = 6;
+/// The try: no more than what got through, for this long and this many packets, but never for
+/// longer than the third figure; and a rate below the fourth is not tried at all: no line for
+/// this program is that narrow, so it is something else.
+const LIMIT_TRY_FOR: Duration = Duration::from_millis(300);
+const LIMIT_TRY_PACKETS: usize = 300;
+const LIMIT_FEWEST: usize = 40;
+const LIMIT_TRY_MOST: Duration = Duration::from_millis(1500);
+const LIMIT_TRY_LEAST: f64 = 64.0 * 1024.0;
+/// It was the rate if no more than this share is lost then, or no more than so many packets.
+/// Otherwise what got through during the try is tried next, this often at most; and if more
+/// than the third figure is lost even then, it was not the rate: such a line loses nothing
+/// when no more is sent than it lets through.
+const LIMIT_FEW: f64 = 0.01;
+const LIMIT_FEW_LOST: usize = 3;
+const LIMIT_CLOSE: f64 = 0.03;
+/// The try itself is made this far below what got through: packets leave a few at a time, and
+/// right at the rate two connections that send at the same moment lose a packet or two.
+const LIMIT_TRY_UNDER: f64 = 0.9;
+const LIMIT_LEFT: f64 = 0.67;
+const LIMIT_TRIES: u32 = 2;
+/// What arrived is remembered in pieces this long, so many of them. A rate is not tried if for
+/// so many pieces on end, not long ago, this many times as much got through, or for half as
+/// many pieces the other figure: such a line makes up for a pause, but not for seconds on end.
+/// And as long as there is no past of the shorter length to look at, nothing is tried at all:
+/// at the very beginning what gets through says little.
+const PAST_PIECE: Duration = Duration::from_millis(500);
+const PAST_PIECES: usize = 24;
+const PAST_ROW: u32 = 8;
+const LIMIT_CARRIED: f64 = 1.5;
+const LIMIT_CARRIED_SHORT: f64 = 2.0;
+/// A line that still loses this share although no more is sent than it was taken to let through
+/// has no such rate: it loses packets by chance, and for a moment it lost fewer.
+const LIMIT_DOUBT: f64 = 0.06;
+/// If it was not the rate, it is not tried again for this long, and each further time twice as
+/// long. On a line where such a rate was found before, an eighth of that for each time, but
+/// never less than this.
+const LIMIT_NOT_AGAIN: Duration = Duration::from_secs(20);
+const LIMIT_AGAIN_SOONEST: Duration = Duration::from_secs(1);
+/// Once it is known, that much is sent, not less: a few per cent less, and a scene that needs
+/// about what the line lets through falls further and further behind, while sending without
+/// any regard would have got it through. The little that is lost right at the rate is made
+/// good by the repair packets. So much more lost than the line loses anyway means that less
+/// gets through by now.
+const LIMIT_KEEP: f64 = 1.0;
+const LIMIT_LOWER: f64 = 0.08;
+/// Lowered, the losses must be down to `LIMIT_LEFT` of what they were, or to fewer packets than
+/// this. Otherwise it is lowered again, this often in a row; if even that does not help, the
+/// losses do not come from the rate.
+const LIMIT_STILL: usize = 3;
+const LIMIT_LOWERINGS: u32 = 3;
+/// And over a longer time, with at least so many packets, this much more is too much already, and
+/// with no more than this the rate may be raised.
+const LIMIT_SLOWLY: Duration = Duration::from_secs(1);
+const LIMIT_SLOWLY_PACKETS: usize = 50;
+const LIMIT_SOME: f64 = 0.025;
+const LIMIT_NONE: f64 = 0.01;
+/// It is raised after this long, later after a raise that was one too many. Such a line forgives
+/// a little too much for a while, so small steps show late. Each step adds so many bytes a
+/// second, times one of these, or this part of the rate if that is more: steps of the same size
+/// for all let programs that share a line come to equal parts.
+const LIMIT_RAISE: Duration = Duration::from_secs(3);
+const LIMIT_RAISE_MOST: Duration = Duration::from_secs(24);
+const LIMIT_STEP: f64 = 10.0 * 1024.0;
+const LIMIT_STEPS: [f64; 10] = [1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 6.0, 6.0];
+const LIMIT_STEP_PART: f64 = 0.01;
+/// What got through when the rate proved too high is remembered for twice this long, and twice
+/// as long again each time a raise beyond it fails; meanwhile the rate does not go beyond this
+/// many times that figure (a little over it: the figure is on the low side, see `LIMIT_KEEP`).
+const LIMIT_TOP_FOR: Duration = Duration::from_secs(30);
+const LIMIT_TOP_MOST: Duration = Duration::from_secs(240);
+const LIMIT_UNDER_TOP: f64 = 1.03;
+/// A rate that no connection has used for this long is forgotten: if it is still there, it will
+/// show. The server's own line stays as it is, so there it is kept for this long: otherwise the
+/// first session after every pause would begin by sending far too much.
+const LIMIT_FORGET: Duration = Duration::from_secs(30);
+const LIMIT_FORGET_SHARED: Duration = Duration::from_secs(24 * 3600);
+/// Repair packets on such a line: what is lost there is lost because of the rate, and more
+/// packets make it worse. Until that is sure they and the second copies get this part of the rate.
+const LIMIT_REPAIR: f64 = 0.1;
+const LIMIT_OTHERS: f64 = 0.25;
+const LIMIT_OTHERS_BURST: f64 = 8.0 * 1024.0;
+/// What a datagram takes up on the line besides its own bytes, and a segment of data with it.
+const ON_THE_LINE: usize = 28;
+const SEGMENT_ON_THE_LINE: usize = HEADER_LEN + SEGMENT_HEADER_LEN + ON_THE_LINE;
+/// A connection that had to wait for its part of the rate counts as wanting more for this long.
+const LIMIT_WANTS: Duration = Duration::from_millis(300);
+/// Such a line counts what it lets through, and what was not used for a moment may be made up
+/// for at once: a whole picture gets through in no time if little was sent just before. How
+/// long a moment that is, nobody tells. It is taken to be this long at first: with less, a
+/// large picture has to wait although the line would let it through at once, and nothing is
+/// gained over sending without any regard. A third less whenever packets sent that way are
+/// lost, this part of all that are lost; and half as long again, up to the third figure, when
+/// they have got through for a while: at first after this long, twice as long after each time
+/// it was too much. So it stays just below what the line allows most of the time.
+const LIMIT_BURST: Duration = Duration::from_millis(500);
+const LIMIT_BURST_PART: f64 = 0.6;
+const LIMIT_BURST_MOST: Duration = Duration::from_millis(1000);
+const LIMIT_BURST_WAIT: Duration = Duration::from_secs(5);
+const LIMIT_BURST_WAIT_MOST: Duration = Duration::from_secs(80);
+const LIMIT_BURST_PACKETS: usize = 20;
+const LEAST_PACE: f64 = 8.0 * 1024.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -535,6 +714,20 @@ pub struct Limits {
     pub first_window: u64,
     /// Send the packets that open the connection twice.
     pub greet_twice: bool,
+    /// Whether to look for a rate over which the line drops everything (see `Limit`).
+    pub line: Line,
+}
+
+/// What a program knows of the line its connections go out over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Line {
+    /// Nothing, and it is not looked into.
+    Unknown,
+    /// Each connection finds out for itself whether its line drops what is over a rate.
+    Each,
+    /// All connections go out over one and the same line, as those of the server do: what
+    /// that line lets through is found out for all of them together.
+    Shared,
 }
 
 /// For a computer that controls or is controlled: its line is its own.
@@ -543,6 +736,7 @@ pub const CLIENT: Limits = Limits {
     extra_part: 0.5,
     first_window: 112 * 1024,
     greet_twice: true,
+    line: Line::Unknown,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -565,6 +759,8 @@ struct Sent {
     delivered_at: Instant,
     first_sent_at: Instant,
     app_limited: bool,
+    /// Sent at once, out of what a line that drops what is over a rate had not been used for.
+    saved: bool,
 }
 
 impl Sent {
@@ -578,6 +774,7 @@ impl Sent {
             delivered_at: now,
             first_sent_at: now,
             app_limited: true,
+            saved: false,
         }
     }
 
@@ -707,6 +904,1100 @@ struct Control {
     extra_budget: f64,
     extra_budget_at: Instant,
     limits: Limits,
+
+    // A line that drops what is over a certain rate: see `Limit`. This one's own, unless the
+    // program's connections share one.
+    limit: Limit,
+    id: u64,
+    /// As it stood when it was looked at last: the bytes a second this connection may send, if
+    /// the line is such a one, everything counted as it is on the line; whether that is sure;
+    /// and whether it is being tried.
+    limited: Option<f64>,
+    limit_sure: bool,
+    limit_tried: bool,
+    /// For how long what was not sent may be made up for at once, and whether that is what is
+    /// being sent now.
+    limit_burst: Duration,
+    saved: bool,
+    limit_seen_at: Instant,
+    /// All bytes sent, as they are on the line.
+    charged: u64,
+    /// How often something had to wait for that rate since then.
+    limit_held: u32,
+    /// For the log.
+    limit_news: Vec<News>,
+    /// When the bytes sent were counted last, their number then, and the bytes a second since.
+    usage: (Instant, u64, f64),
+}
+
+/// What became of a packet that left at `at`. Bytes are counted as they are on the line here,
+/// headers and all: that is what such a line counts.
+#[derive(Clone, Copy)]
+struct Fate {
+    at: Instant,
+    bytes: u32,
+    lost: bool,
+    /// Sent at once out of what had not been used before (see `LIMIT_BURST`).
+    saved: bool,
+}
+
+/// What `Limit` sees in the packets sent within some time.
+#[derive(Default)]
+struct Seen {
+    packets: usize,
+    lost: usize,
+    /// Those sent out of what had not been used before, and how many of them are lost.
+    saved: usize,
+    lost_saved: usize,
+    /// From the first packet to the last: how long, the bytes that arrived, and the bytes of
+    /// repair packets and second copies, of which nobody tells whether they arrived.
+    time: Duration,
+    arrived: u64,
+    other: u64,
+    /// From the first lost packet to the last one: the same, how many arrived in between, and
+    /// the longest time in which none did.
+    span: Duration,
+    between: usize,
+    between_bytes: u64,
+    between_other: u64,
+    gap: Duration,
+    /// How many times packets were lost one after the other with none arriving in between:
+    /// as many times as packets are lost if each was lost on its own.
+    runs: usize,
+    /// How many packets were sent from the first lost one on, that one included.
+    tail: usize,
+}
+
+impl Seen {
+    fn share(&self) -> f64 {
+        self.lost as f64 / self.packets.max(1) as f64
+    }
+
+    /// Bytes a second that got through from the first packet to the last. Nobody tells how many
+    /// of the repair packets and second copies arrived: as large a part as of the data, it is
+    /// assumed. They follow the data they belong to, so in fact they are the first to be dropped
+    /// when a burst is too much, and the figure is on the high side where there are many of them.
+    /// Too high a figure is put right at once (see `judge`), too low a one only little by little.
+    fn through(&self) -> Option<f64> {
+        let other = self.other as f64 * (1.0 - self.share());
+        (!self.time.is_zero()).then(|| (self.arrived as f64 + other) / self.time.as_secs_f64())
+    }
+
+    /// A line that drops what is over a rate lets packets through all the time while too much is
+    /// sent. During an outage nothing arrives for a while, and that says nothing about a rate.
+    fn steady(&self) -> bool {
+        self.gap <= self.span / 2
+    }
+
+    /// Next to nothing is lost.
+    fn few_lost(&self) -> bool {
+        self.lost <= LIMIT_FEW_LOST || self.share() <= LIMIT_FEW
+    }
+
+    /// Most of what is lost was lost on its own, a packet here and a packet there. That is how
+    /// a line loses that lets through a little less than is sent evenly. A line that loses by
+    /// chance loses several on end.
+    fn one_by_one(&self) -> bool {
+        self.runs * 2 > self.lost
+    }
+
+    /// And from the first lost packet to the last one.
+    fn through_between(&self) -> Option<f64> {
+        let other = self.between_other as f64 * self.between as f64 / (self.between + self.lost).max(1) as f64;
+        (!self.span.is_zero()).then(|| (self.between_bytes as f64 + other) / self.span.as_secs_f64())
+    }
+}
+
+/// A try whether a rate is what the line lets through.
+#[derive(Clone, Copy)]
+struct Trial {
+    since: Instant,
+    /// The share lost before this step.
+    before: f64,
+    /// How often the rate has been corrected by what got through.
+    corrected: u32,
+    /// Once the losses went away: how often more than that has been tried, the rate at which
+    /// they went away, how many seconds' worth of it have gone out on top since, the most
+    /// that has got through, and the most that got through in a step in which some were lost.
+    above: Option<(u32, f64, f64, f64, f64)>,
+    /// Whether this began with losses, not with a rate that had been in use for a while.
+    fresh: bool,
+}
+
+/// What `Limit` has to say in the log, each with the bytes a second it is about.
+#[derive(Clone, Copy)]
+enum News {
+    /// Losses look like such a line's: this rate is being tried.
+    Tried(f64),
+    /// The losses went away with it, and there was not enough to send to tell more.
+    Taken(f64),
+    /// And more than that is lost at once: it is such a line.
+    Proved(f64),
+    /// It is no longer taken for one.
+    Gone(f64),
+}
+
+/// One of the connections that share a line: when it was heard of last, the bytes a second it
+/// sends, and until when it counts as wanting to send more than it may.
+struct User {
+    id: u64,
+    at: Instant,
+    usage: f64,
+    wants_until: Instant,
+}
+
+/// A line that drops whatever is over a certain rate.
+///
+/// Nothing gets slower on such a line: a burst is through in no time as long as the line has not
+/// been used for a moment, and when it is used steadily, what is over the rate simply does not
+/// arrive. Neither the round trips nor the speed of what arrives show where the limit is, and
+/// sending lost packets again, or repair packets, only adds to what is dropped.
+///
+/// How it is found:
+/// - It is suspected when a good part of what was sent lately is lost in the way such a line
+///   loses packets (see `fits`), time and again (see `weigh`), with packets arriving all the
+///   while (an outage is not it, see `Seen::steady`) and without anything having to wait on the
+///   way (where packets queue up, the usual ways work).
+/// - What arrived meanwhile is about what the line lets through, unless far more than that
+///   got through for seconds on end not long ago (see `carried`). For a moment no more than
+///   that is sent, and only data, so that it is known what arrives: on such a line nothing is
+///   lost then. If the losses stay, they have another reason, and it is not tried again for a
+///   while.
+/// - If they go away, more is sent for a moment: on such a line a good part is lost again as
+///   soon as it has let through what it makes up for after a pause, and for as long as more
+///   is sent, and what gets through then is the rate. If more gets through each time more is
+///   sent, there is no such rate. Where there is not enough to send to tell, the rate is taken
+///   as it is for the time being.
+/// - A rate that could not be put to that test, and one that was let go because it held
+///   things back without ever having been, is proved as well if most is lost again as soon
+///   as it is gone, and nothing once it is back: that is the same test, made by the traffic.
+/// - A line that loses packets by chance loses them in bursts, with long stretches in between
+///   in which nothing is lost, so now and then it passes one of these tests by luck. Hence a
+///   rate is on trial until it has stood for a while (see `LIMIT_CALM`): the first losses
+///   that such a line does not explain are the end of it. And one that has not been proved
+///   is never put right by what is lost at it: it is let go, and found again if it was one.
+///
+/// What follows from it, as long as it stands:
+/// - No more than that goes out, everything counted as it is on the line; connections that
+///   share the line share the rate (see `part`). What was not used for a moment may go out at
+///   once, as the line itself allows (see `LIMIT_BURST`).
+/// - Hardly any repair packets and no second copies: what is lost is lost because of the rate.
+/// - If more is lost again, in the way such a line loses, the rate is lowered to what gets
+///   through. Losses that do not look like it count against the rate; after enough of them it
+///   is forgotten. Now and then it is raised a little, to see whether more gets through by now.
+struct Limit {
+    fates: VecDeque<Fate>,
+    /// Repair packets and second copies: when they left, and their bytes.
+    others: VecDeque<(Instant, u32)>,
+    /// Bytes a second, once suspected.
+    rate: Option<f64>,
+    /// While it is being tried whether sending less helps: since when, the share lost before,
+    /// and how often the rate has been corrected.
+    trial: Option<Trial>,
+    judge_at: Instant,
+    slowly_at: Instant,
+    not_before: Instant,
+    tries: u32,
+    /// Not before this is anything weighed again, and not before `again_at` it is tried again
+    /// after a try that failed, however much is lost.
+    weigh_at: Instant,
+    again_at: Instant,
+    /// When the rate was changed last, how long to wait before raising it, how many times in a
+    /// row that went well, and whether the last change was a raise.
+    changed_at: Instant,
+    wait: Duration,
+    raised: u32,
+    up: bool,
+    /// The share the line loses anyway, however little is sent.
+    own: f64,
+    /// Whether the line has been seen to lose next to nothing at that rate. Until then the repair
+    /// packets come along as usual: if the losses have another reason after all, they are needed.
+    sure: bool,
+    /// After the rate was lowered because too much was lost: what it was before, the share lost
+    /// then, how often in a row it has been lowered, and when to see whether that helped.
+    lowered: Option<(f64, f64, u32, Instant)>,
+    /// How often such a rate was found on this line and held.
+    found: u32,
+    /// How the heavy losses of late fit such a line: see `weigh`. And when to weigh next.
+    credit: i32,
+    heavy_at: Instant,
+    /// How many looks in a row found losses that such a line does not explain, or none at all.
+    unexplained: u32,
+    calm: u32,
+    /// What got through when the rate proved too high last, when that was, and for how long it
+    /// is taken for the most the line lets through; and whether the rate has ever proved too
+    /// high since it was found.
+    top: Option<(f64, Instant)>,
+    top_for: Duration,
+    topped: bool,
+    /// Whether it has stood for a while without losses that it does not explain: see
+    /// `LIMIT_CALM`.
+    mature: bool,
+    /// The bytes that arrived, by the time they were sent, in pieces of `PAST_PIECE`.
+    past: VecDeque<(Instant, u64)>,
+    /// For how long it has held something back without having proved too high yet, and when
+    /// to try next whether more is lost above it.
+    unproven: Duration,
+    above_at: Instant,
+    /// When it was dropped for that last, and how often it was found again soon after.
+    dropped_at: Option<Instant>,
+    again: u32,
+    /// How often something had to wait for the rate since it was changed last, and when last;
+    /// and when a connection sent anything to speak of last.
+    held: u32,
+    held_at: Instant,
+    used_at: Instant,
+    /// For how long what was not used may be made up for at once (see `LIMIT_BURST`), when
+    /// that was changed last, and how long to wait before taking it for longer.
+    burst: Duration,
+    burst_at: Instant,
+    burst_wait: Duration,
+    forget_after: Duration,
+    /// To be written to the log.
+    news: Vec<News>,
+    /// The connections that share it.
+    users: Vec<User>,
+}
+
+/// The line of a program all of whose connections share one (`Line::Shared`).
+static LINE: Mutex<Option<Limit>> = Mutex::new(None);
+static IDS: AtomicU64 = AtomicU64::new(1);
+
+impl Limit {
+    fn new(now: Instant, forget_after: Duration) -> Self {
+        Self {
+            fates: VecDeque::new(),
+            others: VecDeque::new(),
+            rate: None,
+            trial: None,
+            judge_at: now,
+            slowly_at: now,
+            not_before: now,
+            weigh_at: now,
+            again_at: now,
+            tries: 0,
+            changed_at: now,
+            wait: LIMIT_RAISE,
+            raised: 0,
+            up: false,
+            own: 0.0,
+            sure: false,
+            lowered: None,
+            found: 0,
+            // Most lines are not such lines.
+            credit: -1,
+            heavy_at: now,
+            unexplained: 0,
+            calm: 0,
+            top: None,
+            top_for: LIMIT_TOP_FOR,
+            topped: false,
+            mature: false,
+            past: VecDeque::new(),
+            unproven: Duration::ZERO,
+            above_at: now,
+            dropped_at: None,
+            again: 0,
+            held: 0,
+            held_at: now,
+            used_at: now,
+            burst: LIMIT_BURST,
+            burst_at: now,
+            burst_wait: LIMIT_BURST_WAIT,
+            forget_after,
+            news: Vec::new(),
+            users: Vec::new(),
+        }
+    }
+
+    /// A segment of `bytes` of data that left at `at` arrived, or is lost.
+    fn note(&mut self, at: Instant, bytes: u64, lost: bool, saved: bool) {
+        let bytes = (bytes as usize + SEGMENT_ON_THE_LINE) as u32;
+        self.fates.push_back(Fate { at, bytes, lost, saved });
+        if !lost {
+            self.arrived(at, bytes);
+        }
+    }
+
+    /// It arrived after all: it was only overtaken.
+    fn not_lost(&mut self, at: Instant) {
+        if let Some(f) = self.fates.iter_mut().rev().find(|f| f.lost && f.at == at) {
+            f.lost = false;
+            let bytes = f.bytes;
+            self.arrived(at, bytes);
+        }
+    }
+
+    /// What arrived is remembered for longer than the packets themselves: see `PAST_PIECE`.
+    fn arrived(&mut self, at: Instant, bytes: u32) {
+        match self.past.back_mut() {
+            // News of an older packet now and then goes to the piece at hand: near enough.
+            Some((start, sum)) if at < *start + PAST_PIECE => *sum += bytes as u64,
+            _ => {
+                self.past.push_back((at, bytes as u64));
+                if self.past.len() > PAST_PIECES {
+                    self.past.pop_front();
+                }
+            }
+        }
+    }
+
+    /// The most bytes a second that got through for `pieces` pieces on end, all of it sent
+    /// before `before` and not long before; nothing if there is no such past.
+    fn carried(&self, before: Instant, pieces: u32) -> Option<f64> {
+        let row = PAST_PIECE * pieces;
+        let oldest = before.checked_sub(PAST_PIECE * PAST_PIECES as u32);
+        let mut most = None;
+        for (i, (start, _)) in self.past.iter().enumerate() {
+            let end = *start + row;
+            if end > before {
+                break;
+            }
+            if oldest.map_or(false, |o| *start < o) {
+                continue;
+            }
+            let sum = self.past.iter().skip(i).take_while(|(at, _)| *at < end).map(|(_, bytes)| *bytes).sum::<u64>();
+            most = Some(most.map_or(sum, |m: u64| m.max(sum)));
+        }
+        most.map(|m| m as f64 / row.as_secs_f64())
+    }
+
+    /// Whether the line has carried far more than `rate` of late, for seconds on end.
+    fn carried_more(&self, before: Instant, rate: f64) -> bool {
+        self.carried(before, PAST_ROW).map_or(false, |c| c >= rate * LIMIT_CARRIED)
+            || self.carried(before, PAST_ROW / 2).map_or(false, |c| c >= rate * LIMIT_CARRIED_SHORT)
+    }
+
+    /// A repair packet or a second copy, a datagram of `bytes`, left at `at`.
+    fn other(&mut self, at: Instant, bytes: usize) {
+        self.others.push_back((at, (bytes + ON_THE_LINE) as u32));
+    }
+
+    fn set(&mut self, rate: Option<f64>, up: bool, now: Instant) {
+        self.rate = rate.map(|r| r.max(LEAST_PACE));
+        self.up = up;
+        self.changed_at = now;
+        self.held = 0;
+        self.held_at = now;
+    }
+
+    /// From now on the line is taken for one that drops what is over the rate just set. Whether
+    /// that holds is watched from `slowly_at` on.
+    fn begin(&mut self, slowly_at: Instant) {
+        self.wait = LIMIT_RAISE;
+        self.raised = 0;
+        self.own = 0.0;
+        self.sure = false;
+        self.lowered = None;
+        self.top = None;
+        self.top_for = LIMIT_TOP_FOR;
+        self.topped = false;
+        self.mature = false;
+        self.unproven = Duration::ZERO;
+        self.slowly_at = slowly_at;
+        // It has yet to show that it explains what is lost from now on.
+        self.credit = 1;
+        self.unexplained = 0;
+        self.calm = 0;
+        self.burst = LIMIT_BURST;
+        self.burst_at = slowly_at;
+        self.burst_wait = LIMIT_BURST_WAIT;
+    }
+
+    /// Whether what is lost was mostly sent at once, out of what had not been used before. Then
+    /// the line makes up for less than it was taken to, and that is put right, not the rate.
+    fn too_much_at_once(&mut self, seen: &Seen, now: Instant) -> bool {
+        if seen.lost_saved < LIMIT_STILL || (seen.lost_saved as f64) < seen.lost as f64 * LIMIT_BURST_PART {
+            return false;
+        }
+        if !self.topped {
+            // A rate that has yet to prove itself gets this answer once, and gives up all of
+            // it: if packets are lost even then, they show that there is no such rate.
+            if self.burst <= CATCH_UP {
+                return false;
+            }
+            self.burst = CATCH_UP;
+            self.burst_at = now;
+            self.burst_wait = LIMIT_BURST_WAIT_MOST;
+            return true;
+        }
+        self.burst = (self.burst * 2 / 3).max(CATCH_UP);
+        self.burst_at = now;
+        self.burst_wait = (self.burst_wait * 2).min(LIMIT_BURST_WAIT_MOST);
+        true
+    }
+
+    /// Heavy losses were looked at, and such a line explains them this well. A line that drops
+    /// what is over a rate explains them nearly every time, one that loses by chance now and
+    /// then; so what counts is how often of late.
+    fn weigh(&mut self, fit: f64) -> bool {
+        let explains = fit >= LIMIT_MAYBE;
+        let counts = if fit >= LIMIT_SURELY {
+            2
+        } else if explains {
+            1
+        } else {
+            -1
+        };
+        self.credit = (self.credit + counts).clamp(-LIMIT_CREDIT, LIMIT_CREDIT);
+        explains
+    }
+
+    /// Too much is lost at the rate `rate`: less gets through by now. `series`: what the rate
+    /// was before it was lowered the first time, the share lost then, and how often it has been
+    /// lowered since. Whether this helped is looked at after `check_in`.
+    fn lower(
+        &mut self,
+        rate: f64,
+        seen: &Seen,
+        series: Option<(f64, f64, u32)>,
+        fitted: bool,
+        now: Instant,
+        check_in: Duration,
+    ) {
+        if self.up {
+            // A raise too many: the next one later, and for longer not beyond what gets through.
+            self.wait = (self.wait * 2).min(LIMIT_RAISE_MOST);
+            if self.top.is_none() {
+                self.top_for = (self.top_for * 2).min(LIMIT_TOP_MOST);
+            }
+        }
+        let share = seen.share();
+        // By the share that is lost; and no more than got through from the first loss to the
+        // last one: before the first one the line may still have forgiven something.
+        let by_share = rate * (1.0 - (share - self.own).max(0.0)) * 0.99;
+        let through = seen.through_between().filter(|_| seen.between >= LIMIT_BETWEEN);
+        let lower = through.map_or(by_share, |t| by_share.min(t * LIMIT_KEEP));
+        if series.is_none() && self.topped {
+            // This is where too much begins by now. (For a rate that has never shown where
+            // that is, losses that look the part are not enough: now and then those of a line
+            // that loses by chance do. That takes sending more and seeing them come back.)
+            let _ = fitted;
+            self.top = Some((through.unwrap_or(by_share / 0.99).min(rate), now));
+        }
+        let (before, then, times) = series.unwrap_or((rate, share, 0));
+        self.lowered = Some((before, then, times + 1, now + check_in));
+        self.set(Some(lower.max(rate * 0.5).min(rate)), false, now);
+        self.raised = 0;
+    }
+
+    /// It is such a line, and `through` is what it lets through: seen to be that (`exact`), or
+    /// no more than what was fine, in which case it is free to be raised little by little.
+    fn prove(&mut self, through: f64, exact: bool, now: Instant, slowly: Duration) {
+        self.set(Some(through * LIMIT_KEEP), false, now);
+        self.begin(now + slowly);
+        self.top = exact.then_some((through, now));
+        self.topped = true;
+        self.tell(News::Proved(through));
+    }
+
+    /// It is let go without holding that against the line: if it is such a line after all,
+    /// that shows at once, most of all by the losses, and it is found again.
+    fn let_go(&mut self, rate: f64, now: Instant) {
+        self.tell(News::Gone(rate));
+        self.set(None, false, now);
+        self.trial = None;
+        self.lowered = None;
+        self.sure = false;
+        self.unexplained = 0;
+        self.calm = 0;
+        self.credit = -1;
+        self.again_at = now + LIMIT_AGAIN_SOONEST;
+        self.dropped_at = Some(now);
+    }
+
+    /// The losses do not come from a rate: nothing is held back for it, and it is not looked for
+    /// again for a while, each time a longer one.
+    fn forget(&mut self, now: Instant) {
+        if let Some(rate) = self.rate {
+            self.tell(News::Gone(rate));
+        }
+        self.set(None, false, now);
+        self.trial = None;
+        self.lowered = None;
+        self.sure = false;
+        self.unexplained = 0;
+        self.calm = 0;
+        self.credit = (self.credit - 1).max(-LIMIT_CREDIT);
+        self.again = 0;
+        self.dropped_at = None;
+        let wait = LIMIT_NOT_AGAIN.as_secs_f64() * (1u32 << self.tries.min(4)) as f64 / (1u32 << (3 * self.found.min(3))) as f64;
+        self.not_before = now + LIMIT_AGAIN_SOONEST.max(Duration::from_secs_f64(wait));
+        self.again_at = now + LIMIT_AGAIN_SOONEST;
+        self.tries += 1;
+    }
+
+    fn tell(&mut self, news: News) {
+        // Whoever reads the log wants the latest, should nobody have fetched them for long.
+        if self.news.len() >= 8 {
+            self.news.remove(0);
+        }
+        self.news.push(news);
+    }
+
+    /// For the log.
+    fn take_news(&mut self) -> Vec<News> {
+        std::mem::take(&mut self.news)
+    }
+
+    /// How well a line that drops what is over a certain rate explains which of the packets sent
+    /// since `from` were lost.
+    ///
+    /// Such a line keeps count: it lets a packet through if it has not let through too much
+    /// lately. So in a burst the first packets arrive and the rest does not, and of a steady
+    /// stream that is too much, every second or third one arrives. A line that loses packets by
+    /// chance loses them anywhere. The count is played through for a number of rates, and the
+    /// answer is how well the best of them agrees with what really happened: 1 for every packet,
+    /// 0 for no better than guessing.
+    fn fits(&self, from: Instant) -> Option<f64> {
+        // When it left, its bytes, and whether it was lost, if that is known.
+        let mut packets: Vec<(Instant, f64, Option<bool>)> = (self.fates.iter())
+            .filter(|f| f.at >= from)
+            .map(|f| (f.at, f.bytes as f64, Some(f.lost)))
+            .chain(self.others.iter().filter(|o| o.0 >= from).map(|o| (o.0, o.1 as f64, None)))
+            .collect();
+        packets.sort_by_key(|p| p.0);
+        let first = packets.iter().position(|p| p.2 == Some(true))?;
+        let last = packets.iter().rposition(|p| p.2 == Some(true))?;
+        let span = packets[last].0.saturating_duration_since(packets[first].0).as_secs_f64();
+        if span <= 0.0 {
+            return None;
+        }
+        // About what got through from the first loss to the last, to begin with.
+        let (mut arrived, mut all, mut known) = (0.0, 0.0, 0.0);
+        for p in &packets[first..=last] {
+            all += p.1;
+            if let Some(lost) = p.2 {
+                known += p.1;
+                if !lost {
+                    arrived += p.1;
+                }
+            }
+        }
+        let about = all * arrived / known.max(1.0) / span;
+        let start = packets[0].0;
+        let times: Vec<f64> = packets.iter().map(|p| p.0.saturating_duration_since(start).as_secs_f64()).collect();
+        let mut best: Option<f64> = None;
+        for rate in [0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.2, 1.35, 1.5].map(|x| x * about) {
+            // The most it ever lets through at once, and what it would at the beginning.
+            for most in [f64::MAX, 0.5, 0.1, 0.02].map(|seconds| seconds * rate) {
+                for begin in [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0].map(|x| x * 1200.0) {
+                    if begin > most && begin > 0.0 {
+                        continue;
+                    }
+                    let (mut count, mut at) = (begin, 0.0);
+                    // Lost as the count says and really, only by the count, only really, neither.
+                    let (mut both, mut said, mut real, mut none) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                    for (p, time) in packets.iter().zip(&times) {
+                        count = (count + (time - at) * rate).min(most);
+                        at = *time;
+                        let through = count >= p.1;
+                        if through {
+                            count -= p.1;
+                        }
+                        match (p.2, through) {
+                            (Some(true), false) => both += 1.0,
+                            (Some(false), false) => said += 1.0,
+                            (Some(true), true) => real += 1.0,
+                            (Some(false), true) => none += 1.0,
+                            (None, _) => {}
+                        }
+                    }
+                    let below = ((both + said) * (both + real) * (none + said) * (none + real)).sqrt();
+                    if below > 0.0 {
+                        let agrees = (both * none - said * real) / below;
+                        best = Some(best.map_or(agrees, |b| b.max(agrees)));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// What became of the packets sent since `from`.
+    fn seen(&self, from: Instant) -> Seen {
+        let mut fates: Vec<Fate> = self.fates.iter().filter(|f| f.at >= from).cloned().collect();
+        fates.sort_by_key(|f| f.at);
+        let mut seen = Seen { packets: fates.len(), ..Default::default() };
+        let (Some(first), Some(last)) = (fates.first(), fates.last()) else {
+            return seen;
+        };
+        let others = |from: Instant, to: Instant| -> u64 {
+            self.others.iter().filter(|o| o.0 >= from && o.0 <= to).map(|o| o.1 as u64).sum()
+        };
+        // Packets leave a few at a time. Those that left together with the first one do not
+        // belong to the time from the first to the last.
+        let after = first.at + Duration::from_millis(1);
+        seen.time = last.at.saturating_duration_since(first.at);
+        seen.lost = fates.iter().filter(|f| f.lost).count();
+        seen.runs = fates.iter().zip(std::iter::once(false).chain(fates.iter().map(|f| f.lost))).filter(|(f, before)| f.lost && !before).count();
+        seen.saved = fates.iter().filter(|f| f.saved).count();
+        seen.lost_saved = fates.iter().filter(|f| f.lost && f.saved).count();
+        seen.arrived = fates.iter().filter(|f| !f.lost && f.at >= after).map(|f| f.bytes as u64).sum();
+        seen.other = others(after, last.at);
+        let (Some(a), Some(b)) = (fates.iter().position(|f| f.lost), fates.iter().rposition(|f| f.lost)) else {
+            return seen;
+        };
+        seen.span = fates[b].at.saturating_duration_since(fates[a].at);
+        seen.tail = fates.len() - a;
+        seen.between_other = others(fates[a].at, fates[b].at);
+        let mut last = fates[a].at;
+        for f in fates[a..=b].iter().filter(|f| !f.lost) {
+            seen.between += 1;
+            seen.between_bytes += f.bytes as u64;
+            seen.gap = seen.gap.max(f.at.saturating_duration_since(last));
+            last = f.at;
+        }
+        seen.gap = seen.gap.max(fates[b].at.saturating_duration_since(last));
+        seen
+    }
+
+    /// Whether this line drops what is over a certain rate, and what that rate is. `srtt`: the
+    /// round trip of the connection that asks; `held`: how often it had to wait for the rate.
+    fn judge(&mut self, now: Instant, srtt: Duration, held: u32) {
+        if held > 0 {
+            self.held += held;
+            self.held_at = now;
+        }
+        if now < self.judge_at {
+            return;
+        }
+        self.judge_at = now + LIMIT_EVERY.max(srtt / 4);
+        let window = LIMIT_WINDOW.max(srtt * 2 + Duration::from_millis(100));
+        // Long enough for the packets it takes, however little gets through.
+        let pace = self.rate.unwrap_or(f64::MAX).max(LEAST_PACE);
+        let slowly = (LIMIT_SLOWLY.max(srtt * 4 + Duration::from_millis(400)))
+            .max(Duration::from_secs_f64((LIMIT_SLOWLY_PACKETS as u64 * 2 * MSS) as f64 / pace));
+        let (Some(oldest), Some(lately)) = (now.checked_sub(slowly + window), now.checked_sub(window)) else {
+            return;
+        };
+        self.fates.retain(|f| f.at >= oldest);
+        while self.others.front().map_or(false, |o| o.0 < oldest) {
+            self.others.pop_front();
+        }
+        // What was sent before the last change tells nothing about the rate as it is now; and
+        // the other connections on the line hear of a change a moment later.
+        let others = if self.users.len() > 1 { LIMIT_EVERY * 2 } else { Duration::ZERO };
+        let settled = self.changed_at + srtt / 2 + Duration::from_millis(10) + others;
+        let since = now.saturating_duration_since(self.changed_at);
+        match (self.rate, self.trial) {
+            (None, _) => {
+                if now < self.again_at {
+                    return;
+                }
+                let seen = self.seen(lately);
+                if seen.packets < LIMIT_PACKETS
+                    || seen.lost < LIMIT_LOST
+                    || seen.share() < LIMIT_SHARE
+                    || seen.span < LIMIT_SPAN.max(srtt / 2)
+                    || !seen.steady()
+                {
+                    return;
+                }
+                // Each stretch is weighed once. Only where most is lost it is looked at every
+                // time, for what it looks like when far too much is sent.
+                let most_lost = seen.share() >= LIMIT_FLOOD;
+                let weigh = now >= self.weigh_at && now >= self.not_before;
+                if !weigh && !most_lost {
+                    return;
+                }
+                let fit = self.fits(lately).unwrap_or(0.0);
+                if weigh {
+                    self.weigh_at = now + window;
+                    self.weigh(fit);
+                }
+                let flood = most_lost && fit >= LIMIT_SURELY;
+                if !flood && !(weigh && fit >= LIMIT_MAYBE && self.credit >= LIMIT_CREDIT_TRY) {
+                    // Lost by chance, as far as can be told so far.
+                    return;
+                }
+                let Some(through) = (seen.through_between())
+                    .filter(|t| seen.between >= LIMIT_BETWEEN && *t >= LIMIT_TRY_LEAST)
+                else {
+                    return;
+                };
+                if !flood && self.carried(lately, PAST_ROW / 2).is_none() || self.carried_more(lately, through) {
+                    // There is no past to go by yet, and it is not as plain as it is when most
+                    // is lost; or far more than that got through for seconds on end, not long
+                    // ago.
+                    self.again_at = now + LIMIT_AGAIN_SOONEST / 4;
+                    return;
+                }
+                // Let go because it had not proved itself, and at once most is lost again, the
+                // way such a line loses: that speaks for it.
+                self.again = match self.dropped_at.take() {
+                    Some(at) if flood && now.saturating_duration_since(at) < LIMIT_FOUND_AGAIN => self.again + 1,
+                    _ => 0,
+                };
+                self.set(Some(through * LIMIT_TRY_UNDER), false, now);
+                self.trial = Some(Trial { since: now, before: seen.share(), corrected: 0, above: None, fresh: true });
+                self.tell(News::Tried(through * LIMIT_TRY_UNDER));
+            }
+            (Some(rate), Some(trial)) => {
+                let seen = self.seen(settled);
+                let long_enough = LIMIT_TRY_FOR.max(srtt + Duration::from_millis(100));
+                let tried = now.saturating_duration_since(trial.since);
+                // That hardly any are lost takes many packets to say; that too many are, shows
+                // sooner. Above the rate the losses have to be seen to go on: no early answer.
+                let above = trial.above.is_some();
+                let many_lost = !above && seen.packets >= LIMIT_FEWEST && !seen.few_lost();
+                // Where most was lost before, it is plain enough what the line is: every moment
+                // of sending far too much costs more than a shorter look.
+                let plain = trial.corrected == 0 && trial.before >= LIMIT_FLOOD && self.again == 0;
+                let enough = if above || plain { LIMIT_ABOVE_PACKETS } else { LIMIT_TRY_PACKETS };
+                let longest = LIMIT_TRY_MOST.max(srtt * 4);
+                if tried < long_enough || seen.packets < enough && !many_lost && tried < longest {
+                    return;
+                }
+                self.trial = None;
+                let through = seen.through().unwrap_or(rate).min(rate);
+                if let Some((times, base, on_top, fine, lossy)) = trial.above {
+                    // More than what was fine: are the losses back, the way such a line loses,
+                    // and for as long as more is sent?
+                    if seen.lost >= LIMIT_LOST
+                        && seen.lost as f64 >= seen.tail as f64 * LIMIT_ABOVE_LOST
+                        && seen.between >= LIMIT_ABOVE_BETWEEN
+                        && self.fits(settled).unwrap_or(0.0) >= LIMIT_MAYBE
+                    {
+                        // Yes: it is such a line. What it lets through is what got through from
+                        // the first loss on: before that it made up for the time of sending less.
+                        // No less than what the try has just shown to be fine; a rate that had
+                        // merely been held for a while shows no such thing: the line may have
+                        // been making up all along.
+                        let least = if trial.fresh { base } else { LIMIT_TRY_LEAST };
+                        let through = seen.through_between().filter(|_| seen.between >= LIMIT_BETWEEN);
+                        let through = through.map_or(base, |t| t.max(least).min(rate));
+                        self.prove(through, true, now, slowly);
+                        return;
+                    }
+                    let used = through >= rate * LIMIT_USED && seen.packets >= LIMIT_ABOVE_PACKETS;
+                    // What got through, the line lets through: with or without a few losses.
+                    let fine = fine.max(through);
+                    let on_top = on_top + (through / base - 1.0).max(0.0) * seen.time.as_secs_f64();
+                    if lossy > 0.0 && through >= lossy * LIMIT_MORE {
+                        // Some were lost in an earlier step, and now far more gets through than
+                        // did then: they were not lost to a rate.
+                        self.forget(now);
+                    } else if !used {
+                        // There was not that much to send, so this tells no more. Later again.
+                        if trial.fresh && self.again > 0 {
+                            // But it has been here before: taken, let go for want of proof,
+                            // and at once most was lost again, and gone again at this rate.
+                            // That is proof too. What got through just now is the better
+                            // figure if some were lost; otherwise the line was making up.
+                            let between = seen.through_between().filter(|_| seen.between >= LIMIT_BETWEEN && !seen.few_lost());
+                            match between {
+                                Some(through) => self.prove(through.max(base).min(rate), true, now, slowly),
+                                None => self.prove(base / LIMIT_TRY_UNDER, false, now, slowly),
+                            }
+                        } else if trial.fresh {
+                            self.set(Some(fine * LIMIT_KEEP), false, now);
+                            self.begin(now + slowly);
+                            self.tell(News::Taken(fine * LIMIT_KEEP));
+                        } else {
+                            self.set(Some(fine), false, now);
+                            self.slowly_at = now + slowly;
+                        }
+                        self.above_at = now + LIMIT_ABOVE_AGAIN;
+                    } else if on_top < LIMIT_MADE_UP && times < LIMIT_ABOVE_TIMES {
+                        // No. But the line may still be making up for the time before.
+                        let lossy = if seen.few_lost() { lossy } else { lossy.max(through) };
+                        self.set(Some(rate * LIMIT_ABOVE), false, now);
+                        self.trial = Some(Trial { since: now, above: Some((times + 1, base, on_top, fine, lossy)), ..trial });
+                    } else {
+                        // Far more than it seemed gets through without losses: no such rate.
+                        self.forget(now);
+                    }
+                    return;
+                }
+                let gone = seen.few_lost();
+                if gone && self.again > 0 && seen.packets >= LIMIT_FEWEST && through < rate * LIMIT_USED {
+                    // Found again (see above, where the same is said of the step that follows),
+                    // and there is not enough to send to see more.
+                    self.prove(rate / LIMIT_TRY_UNDER, false, now, slowly);
+                } else if gone && (seen.packets < LIMIT_FEWEST || through < rate * LIMIT_USED) {
+                    // The losses are gone, but hardly anything was sent, or far less than the
+                    // rate: that does not tell whether it is the rate. It is taken as it is, and
+                    // put right when it holds something back.
+                    // (What got through when the losses were heavy, that is; the try was made
+                    // a little below it.)
+                    let taken = rate / LIMIT_TRY_UNDER * LIMIT_KEEP;
+                    self.set(Some(taken), false, now);
+                    self.begin(now + slowly);
+                    self.tell(News::Taken(taken));
+                } else if gone {
+                    // The losses are gone. On such a line they are back at once when more is sent.
+                    self.set(Some(rate * LIMIT_ABOVE), false, now);
+                    self.trial = Some(Trial { since: now, above: Some((1, rate, 0.0, rate, 0.0)), ..trial });
+                } else if seen.between < LIMIT_BETWEEN
+                    || trial.corrected > 0 && seen.share() > LIMIT_CLOSE
+                    || self.carried_more(lately, through)
+                {
+                    // Lost in one go, with hardly any arriving in between. Or still some are
+                    // lost although less was sent than got through before. Or what got through
+                    // now is far less than the line carried for seconds not long ago. Either
+                    // way it is not the rate.
+                    self.forget(now);
+                } else if trial.corrected < LIMIT_TRIES {
+                    // The first figure is a rough one: nobody tells how many of the repair
+                    // packets arrived. During the try only data is sent, so what gets through
+                    // now is known, and that is what the line lets through, if it is such a
+                    // line: then nothing more is lost a little below that. A line that loses by
+                    // chance goes on losing.
+                    self.set(Some(through * LIMIT_TRY_UNDER), false, now);
+                    self.trial = Some(Trial { since: now, before: seen.share(), corrected: trial.corrected + 1, ..trial });
+                } else {
+                    self.forget(now);
+                }
+            }
+            (Some(rate), None) => {
+                if now.saturating_duration_since(self.held_at.max(self.used_at)) > self.forget_after {
+                    self.tell(News::Gone(rate));
+                    self.set(None, false, now);
+                    return;
+                }
+                if !self.topped && held > 0 {
+                    // About the time since it was looked at last.
+                    self.unproven += LIMIT_EVERY.max(srtt / 4);
+                    if self.unproven > LIMIT_UNPROVEN * (1 << (2 * self.again.min(4))) {
+                        // It holds things back, and has not shown that more would be lost. If
+                        // it is a rate after all, that shows at once, and nothing stands in the
+                        // way of finding it again.
+                        self.let_go(rate, now);
+                        return;
+                    }
+                }
+                if let Some((before, then, times, at)) = self.lowered {
+                    // Lowered a moment ago: did that help?
+                    let seen = self.seen(settled);
+                    if now < at || seen.packets < LIMIT_FEWEST && now < at + slowly {
+                        return;
+                    }
+                    let share = seen.share();
+                    self.slowly_at = now + slowly;
+                    if self.too_much_at_once(&seen, now) {
+                        // What is still lost has another reason.
+                        self.lowered = None;
+                    } else if seen.packets < LIMIT_FEWEST
+                        || seen.lost < LIMIT_STILL
+                        || share - self.own < (then - self.own) * LIMIT_LEFT
+                    {
+                        // Yes; or hardly anything is sent any more, and then it does not matter.
+                        self.lowered = None;
+                    } else if times < LIMIT_LOWERINGS {
+                        // Not enough: again, by what is lost now.
+                        self.lower(rate, &seen, Some((before, then, times)), false, now, window + srtt);
+                    } else if share >= LIMIT_DOUBT || !self.topped {
+                        // Less and less was sent, and as much is lost: there is no such rate.
+                        self.forget(now);
+                    } else {
+                        // That much the line loses anyway.
+                        self.lowered = None;
+                        self.own = share;
+                        self.set(Some(before), false, now);
+                    }
+                    return;
+                }
+                let recent = settled.max(lately);
+                let seen = self.seen(recent);
+                if !self.topped
+                    && self.held >= 4
+                    && now >= self.above_at
+                    && recent == lately
+                    && seen.packets >= LIMIT_ABOVE_PACKETS / 2
+                    && seen.few_lost()
+                    && seen.through().map_or(false, |t| t >= rate * LIMIT_USED)
+                {
+                    // It is used to the full, nothing is lost, and it has yet to show that it
+                    // is what the line lets through: on such a line more is lost at once.
+                    self.set(Some(rate * LIMIT_ABOVE), false, now);
+                    self.trial = Some(Trial { since: now, before: seen.share(), corrected: 1, above: Some((1, rate, 0.0, rate, 0.0)), fresh: false });
+                    return;
+                }
+                if now >= self.heavy_at
+                    && seen.packets >= LIMIT_FEWEST
+                    && seen.lost >= LIMIT_LOST / 2
+                    && seen.share() >= self.own + LIMIT_LOWER
+                    && seen.steady()
+                {
+                    self.heavy_at = now + window / 2;
+                    self.calm = 0;
+                    if self.too_much_at_once(&seen, now) {
+                        return;
+                    }
+                    let fit = self.fits(recent).unwrap_or(0.0);
+                    let explained = self.weigh(fit);
+                    if !self.topped {
+                        // It has never shown where too much begins, so what is lost at it does
+                        // not tell where to put it: on a line that loses by chance that would
+                        // be lower and lower. It was not the rate, or there is none.
+                        if explained {
+                            self.let_go(rate, now);
+                        } else {
+                            self.forget(now);
+                        }
+                    } else if explained {
+                        // Far less gets through by now: another program shares the line, or the
+                        // last raise was one too many.
+                        self.lower(rate, &seen, None, true, now, window + srtt);
+                    } else if !self.mature || self.credit <= 1 - LIMIT_CREDIT {
+                        // A good part is lost in a way that such a line does not explain: at a
+                        // rate still on trial, or time and again. These losses do not come from
+                        // a rate.
+                        self.forget(now);
+                    }
+                    return;
+                }
+                if now < self.slowly_at || settled + slowly > now {
+                    return;
+                }
+                self.slowly_at = now + slowly / 2;
+                let Some(from) = now.checked_sub(slowly) else {
+                    return;
+                };
+                let seen = self.seen(from);
+                if seen.packets < LIMIT_SLOWLY_PACKETS {
+                    return;
+                }
+                let share = seen.share();
+                // After a raise a little is too much already; otherwise it takes more, and
+                // more than chance makes of what the line loses anyway.
+                let raised = self.up && since < LIMIT_RAISE_MOST;
+                let chance = 2.0 * (self.own * (1.0 - self.own) / seen.packets as f64).sqrt();
+                let some = if raised { LIMIT_NONE } else { LIMIT_SOME };
+                if seen.lost >= LIMIT_STILL && share >= self.own + some.max(chance) {
+                    self.calm = 0;
+                    if !seen.steady() || self.too_much_at_once(&seen, now) {
+                        // An outage: that happens on any line. Or too much at once.
+                        return;
+                    }
+                    let fitted = self.fits(from).unwrap_or(0.0) >= LIMIT_MAYBE;
+                    if !self.topped {
+                        // As above.
+                        if fitted {
+                            self.let_go(rate, now);
+                        } else {
+                            self.forget(now);
+                        }
+                        return;
+                    }
+                    if fitted || raised || !self.mature && share < LIMIT_DOUBT && seen.one_by_one() {
+                        // The raise was one too many, or less gets through than before; or it
+                        // has only just shown where too much begins, and a packet is lost here
+                        // and there: a little less, then.
+                        self.unexplained = 0;
+                        self.lower(rate, &seen, None, fitted, now, slowly);
+                        return;
+                    }
+                    // Not the way such a line loses; and at a rate that was fine before, or one
+                    // that has yet to show that it is one.
+                    self.unexplained += 1;
+                    if self.unexplained >= LIMIT_UNEXPLAINED || !self.mature {
+                        self.unexplained = 0;
+                        if share >= LIMIT_DOUBT || !self.topped || !self.mature {
+                            self.forget(now);
+                        } else {
+                            // That much the line loses anyway.
+                            self.own = share;
+                        }
+                    }
+                    return;
+                }
+                if self.topped {
+                    // A rate that has yet to prove itself gets no fresh start.
+                    self.unexplained = 0;
+                }
+                self.calm += 1;
+                if self.calm >= LIMIT_CALM {
+                    self.mature = true;
+                }
+                // Repair packets are of no use on such a line. On any other they are needed, so
+                // they stay until it has shown for a while that it is one.
+                self.sure = self.sure || self.mature;
+                if self.calm == LIMIT_CALM && self.topped {
+                    self.found += 1;
+                    self.tries = 0;
+                    self.credit = (self.credit + 1).min(LIMIT_CREDIT);
+                }
+                if share < self.own {
+                    self.own = self.own * 0.7 + share * 0.3;
+                }
+                if seen.saved >= LIMIT_BURST_PACKETS
+                    && seen.lost_saved == 0
+                    && now.saturating_duration_since(self.burst_at) >= self.burst_wait
+                {
+                    // What went out at once got through: perhaps even more would.
+                    self.burst = (self.burst * 3 / 2).min(LIMIT_BURST_MOST);
+                    self.burst_at = now;
+                }
+                if share <= self.own + LIMIT_NONE && self.held >= 4 && since >= self.wait {
+                    // There was more to send, and nothing is lost: perhaps more gets through.
+                    let steps = LIMIT_STEPS[(self.raised as usize).min(LIMIT_STEPS.len() - 1)];
+                    let step = (LIMIT_STEP * steps).max(rate * LIMIT_STEP_PART * steps);
+                    let higher = match self.top {
+                        // Not beyond what got through when it was too much, for a while.
+                        Some((top, at)) if now.saturating_duration_since(at) < self.top_for => {
+                            (rate + step).min(top * LIMIT_UNDER_TOP)
+                        }
+                        Some(_) => {
+                            // Long ago: one step beyond, to see whether that still holds.
+                            self.top = None;
+                            self.raised = 0;
+                            rate + LIMIT_STEP.max(rate * LIMIT_STEP_PART)
+                        }
+                        None => {
+                            if self.raised >= 2 {
+                                self.top_for = LIMIT_TOP_FOR;
+                            }
+                            rate + step
+                        }
+                    };
+                    if higher >= rate + 1024.0 {
+                        self.set(Some(higher), true, now);
+                        self.raised += 1;
+                    } else {
+                        // As high as it goes for now; ask again later.
+                        self.held = 0;
+                        self.changed_at = now;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The part of the rate for the connection `id`, which sends `usage` bytes a second and had
+    /// to wait for its part or not. Those that send less than an equal part keep what they need,
+    /// and the rest is divided among the others.
+    fn part(&mut self, id: u64, now: Instant, usage: f64, wants: bool) -> Option<f64> {
+        self.users.retain(|u| now.saturating_duration_since(u.at) < Duration::from_secs(2));
+        match self.users.iter_mut().find(|u| u.id == id) {
+            Some(user) => {
+                user.at = now;
+                user.usage = usage;
+                if wants {
+                    user.wants_until = now + LIMIT_WANTS;
+                }
+            }
+            None => self.users.push(User { id, at: now, usage, wants_until: if wants { now + LIMIT_WANTS } else { now } }),
+        }
+        if usage > LEAST_PACE {
+            self.used_at = now;
+        }
+        let rate = self.rate?;
+        let mut needs: Vec<(u64, f64)> = (self.users.iter())
+            .map(|u| (u.id, if now < u.wants_until { f64::MAX } else { u.usage * 1.25 + LEAST_PACE }))
+            .collect();
+        needs.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let (mut left, mut part) = (rate, rate);
+        for (i, (user, need)) in needs.iter().enumerate() {
+            let gets = need.min(left / (needs.len() - i) as f64);
+            left -= gets;
+            if *user == id {
+                part = gets;
+            }
+        }
+        Some(part.max(LEAST_PACE))
+    }
 }
 
 /// What one end tells the other about the segments that come in.
@@ -822,11 +2113,68 @@ impl Control {
             extra_budget: EXTRA_BURST,
             extra_budget_at: now,
             limits,
+            limit: Limit::new(now, LIMIT_FORGET),
+            id: IDS.fetch_add(1, Ordering::Relaxed),
+            limited: None,
+            limit_sure: false,
+            limit_tried: false,
+            limit_burst: Duration::ZERO,
+            saved: false,
+            limit_seen_at: now,
+            charged: 0,
+            limit_held: 0,
+            limit_news: Vec::new(),
+            usage: (now, 0, 0.0),
         }
     }
 
-    fn rate(&self) -> f64 {
+    /// How quickly the line delivered at its best lately.
+    fn measured(&self) -> f64 {
         self.rates.front().map_or(0.0, |r| r.1)
+    }
+
+    /// What it carries: that, but no more than a line that drops the rest lets through.
+    fn rate(&self) -> f64 {
+        match (self.measured(), self.limited) {
+            (rate, Some(limit)) if rate > 0.0 => rate.min(limit),
+            (rate, _) => rate,
+        }
+    }
+
+    /// This connection's `Limit`, or the one all connections of the program share.
+    fn with_limit<R>(&mut self, f: impl FnOnce(&mut Limit) -> R) -> R {
+        if self.limits.line == Line::Shared {
+            let mut line = LINE.lock().unwrap_or_else(|e| e.into_inner());
+            f(line.get_or_insert_with(|| Limit::new(Instant::now(), LIMIT_FORGET_SHARED)))
+        } else {
+            f(&mut self.limit)
+        }
+    }
+
+    /// Lets `Limit` look at what became of the packets sent lately, and notes what it allows.
+    fn judge(&mut self, now: Instant) {
+        if self.limits.line == Line::Unknown {
+            return;
+        }
+        self.limit_seen_at = now;
+        let since = now.saturating_duration_since(self.usage.0);
+        if since >= Duration::from_millis(100) {
+            let rate = self.charged.saturating_sub(self.usage.1) as f64 / since.as_secs_f64();
+            self.usage = (now, self.charged, self.usage.2 * 0.5 + rate * 0.5);
+        }
+        let srtt = self.srtt.unwrap_or_default();
+        let (id, usage, held) = (self.id, self.usage.2, std::mem::take(&mut self.limit_held));
+        let (limited, sure, tried, burst, news) = self.with_limit(|limit| {
+            limit.judge(now, srtt, held);
+            let part = limit.part(id, now, usage, held > 0);
+            (part, limit.sure, limit.trial.is_some(), limit.burst, limit.take_news())
+        });
+        self.limited = limited;
+        self.limit_sure = sure;
+        self.limit_tried = tried;
+        // While a rate is tried, nothing is to blur what gets through at that rate.
+        self.limit_burst = if tried { Duration::ZERO } else { burst };
+        self.limit_news.extend(news);
     }
 
     /// Whether what is sent now tells nothing about how much the line carries: there was nothing more
@@ -906,7 +2254,9 @@ impl Control {
 
     fn window(&self) -> u64 {
         let (Some(rtt), true) = (self.rtt_min, self.rate() > 0.0) else {
-            return self.limits.first_window;
+            // Nothing is known of this connection yet, but perhaps of the line.
+            let known = self.limited.map_or(u64::MAX, |limit| (limit * 0.1) as u64);
+            return self.limits.first_window.min(known.max(MIN_WINDOW));
         };
         // What the line holds when it is just full.
         let holds = self.rate() * (rtt + Duration::from_millis(10)).as_secs_f64();
@@ -922,15 +2272,24 @@ impl Control {
         const CYCLE: [f64; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
         let rtt = self.rtt_min.or(self.srtt).unwrap_or(Duration::from_millis(100));
         let first = self.limits.first_window as f64 / rtt.as_secs_f64().max(0.01);
-        if self.rate() == 0.0 {
+        if self.measured() == 0.0 && self.limited.is_none() {
             return first * 2.0;
         }
-        if self.filled {
-            self.rate() * CYCLE[self.phase]
+        let pace = if self.filled {
+            self.measured() * CYCLE[self.phase]
         } else {
-            (self.rate() * 2.5).max(first)
+            (self.measured() * 2.5).max(first)
         }
-        .max(32.0 * 1024.0)
+        .max(32.0 * 1024.0);
+        match self.limited {
+            // Not a bit more, everything counted (see `spend`): what is over it is lost for
+            // certain. And no less because of what was measured: that is the data alone. But
+            // if packets queue up on the way to this peer, the line to it carries less than
+            // that, and how much shows in the usual way.
+            Some(limit) if self.full_since.is_some() => limit.max(LEAST_PACE).min(pace),
+            Some(limit) => limit.max(LEAST_PACE),
+            None => pace,
+        }
     }
 
     fn may_accept(&self, now: Instant) -> bool {
@@ -996,6 +2355,12 @@ impl Control {
         if self.queue.is_empty() {
             self.app_limited_until = (self.delivered + self.pipe()).max(1);
         }
+        if (self.limits.line == Line::Shared || self.limited.is_some())
+            && now.saturating_duration_since(self.limit_seen_at) >= LIMIT_EVERY * 2
+        {
+            // What the others on the line do changes this connection's part as well.
+            self.judge(now);
+        }
         let paced = now < self.next_send;
         if !self.lost.is_empty() && self.on_the_way < self.window() {
             if !paced {
@@ -1023,6 +2388,9 @@ impl Control {
             return Step::Wait(again_at);
         }
         if paced {
+            if self.limited.is_some() {
+                self.limit_held += 1;
+            }
             sooner(Some(self.next_send));
             return Step::Wait(again_at);
         }
@@ -1042,27 +2410,68 @@ impl Control {
         }
         self.queued -= chunk.len() as u64;
         self.handed += chunk.len() as u64;
-        self.spend(chunk.len(), now);
+        let segments = (chunk.len() + MSS as usize - 1) / MSS as usize;
+        self.saved = self.saved_up(now);
+        self.spend(chunk.len(), chunk.len() + segments * SEGMENT_ON_THE_LINE, now);
         Step::Hand(chunk)
     }
 
-    fn spend(&mut self, n: usize, now: Instant) {
-        let from = self.next_send.max(now.checked_sub(CATCH_UP).unwrap_or(now));
-        self.next_send = from + Duration::from_secs_f64(n as f64 / self.pace());
+    /// From when the pace counts. A line that drops what is over a rate makes up for what was
+    /// not used for a moment, so there that may go out at once: see `LIMIT_BURST`.
+    fn pace_from(&self, now: Instant) -> Instant {
+        let back = if self.limited.is_some() { self.limit_burst.max(CATCH_UP) } else { CATCH_UP };
+        self.next_send.max(now.checked_sub(back).unwrap_or(now))
+    }
+
+    /// Whether what is sent now goes out at once because less was sent before.
+    fn saved_up(&self, now: Instant) -> bool {
+        self.limited.is_some() && self.next_send + CATCH_UP < now
+    }
+
+    /// `n` bytes are sent, which are `on_the_line` bytes with all headers: nothing more before
+    /// the pace allows it. A line that drops what is over a rate counts every byte.
+    fn spend(&mut self, n: usize, on_the_line: usize, now: Instant) {
+        self.charged += on_the_line as u64;
+        let n = if self.limited.is_some() { on_the_line } else { n };
+        self.next_send = self.pace_from(now) + Duration::from_secs_f64(n as f64 / self.pace());
+    }
+
+    /// A repair packet or a second copy of `n` bytes is sent. Without such a rate these come on
+    /// top of the pace, as far as `spare` lets them.
+    fn spend_other(&mut self, n: usize, now: Instant) {
+        self.charged += (n + ON_THE_LINE) as u64;
+        if self.limits.line != Line::Unknown {
+            self.with_limit(|limit| limit.other(now, n));
+        }
+        if let Some(limit) = self.limited {
+            let spent = Duration::from_secs_f64((n + ON_THE_LINE) as f64 / limit.max(LEAST_PACE));
+            self.next_send = self.pace_from(now) + spent;
+        }
     }
 
     /// Whether the line can take `n` bytes beyond what is needed: only one that loses packets, or an
     /// easy one, and only if it is far from full. `share` sees to that by itself.
     fn spare(&mut self, n: usize, now: Instant) -> bool {
+        // While it is tried whether a rate is what the line lets through, only data is sent,
+        // of which it is known what arrives. And once the rate is sure, what is lost is lost
+        // because of it, and more packets make that worse.
+        if self.limited.is_some() && (self.limit_sure || self.limit_tried) {
+            return false;
+        }
         let since = now.saturating_duration_since(self.extra_budget_at).as_secs_f64();
         self.extra_budget_at = now;
-        self.extra_budget = (self.extra_budget + since * self.limits.extra).min(EXTRA_BURST);
+        let (extra, most) = match self.limited {
+            Some(limit) => (self.limits.extra.min(limit * LIMIT_OTHERS), LIMIT_OTHERS_BURST),
+            None => (self.limits.extra, EXTRA_BURST),
+        };
+        self.extra_budget = (self.extra_budget + since * extra).min(most);
         let room = self.told.is_some()
             || (self.lossy || self.easy) && self.pipe() <= self.window() * 3 / 4;
         if !room || self.extra_budget < n as f64 {
             return false;
         }
         self.extra_budget -= n as f64;
+        self.spend_other(n, now);
         true
     }
 
@@ -1133,7 +2542,11 @@ impl Control {
         } else {
             0.08
         };
-        (usual * self.care).min(self.room)
+        let share = (usual * self.care).min(self.room);
+        match self.limited {
+            Some(_) if self.limit_sure => share.min(LIMIT_REPAIR),
+            _ => share,
+        }
     }
 
     /// `n` repair packets, each of which covers everything sent lately.
@@ -1164,7 +2577,12 @@ impl Control {
         let mut packets = Vec::with_capacity(n);
         for _ in 0..n {
             if !self.spare(HEADER_LEN + REPAIR_HEAD_LEN + 1 + len, now) {
-                break;
+                // On a line that drops what is over a rate there are few of them, and the data
+                // waits that much longer: see `spend_other`.
+                if !(self.limited.is_some() && self.limit_sure) {
+                    break;
+                }
+                self.spend_other(HEADER_LEN + REPAIR_HEAD_LEN + 1 + len, now);
             }
             self.number = (self.number + 1) % 128;
             let mut out = BytesMut::with_capacity(HEADER_LEN + REPAIR_HEAD_LEN + 1 + len);
@@ -1496,17 +2914,20 @@ impl Control {
                     delivered_at: self.delivered_at,
                     first_sent_at: self.first_sent_at,
                     app_limited: self.app_limited(),
+                    saved: self.saved,
                 };
                 let len = self.sent[i].len();
                 self.emitted += len;
                 self.on_the_way += len;
                 self.last_sent_at = now;
                 if self.told.is_some() {
-                    self.extra_budget += len as f64 * self.limits.extra_part;
+                    if self.limited.is_none() {
+                        self.extra_budget += len as f64 * self.limits.extra_part;
+                    }
                     self.due += self.share();
                     self.bare += 1;
                     self.later = 0;
-                } else if self.easy {
+                } else if self.easy && self.limited.is_none() {
                     self.extra_budget += len as f64 * EXTRA_PART;
                 }
                 self.history.push_back((now, s.sn));
@@ -1531,6 +2952,7 @@ impl Control {
     /// One datagram of lost segments.
     fn send_again(&mut self, now: Instant) -> Option<BytesMut> {
         let mut out = BytesMut::with_capacity(DATAGRAM_LEN);
+        let saved = self.saved_up(now);
         while let Some(&sn) = self.lost.front() {
             let time = self.time_out(now);
             let app_limited = self.app_limited();
@@ -1555,6 +2977,7 @@ impl Control {
                     s.state = State::OnTheWay;
                     s.at = now;
                     s.times += 1;
+                    s.saved = saved;
                     s.delivered = self.delivered;
                     s.delivered_at = self.delivered_at;
                     s.first_sent_at = self.first_sent_at;
@@ -1570,11 +2993,17 @@ impl Control {
         if out.is_empty() {
             return None;
         }
-        self.spend(out.len(), now);
+        self.spend(out.len(), out.len() + ON_THE_LINE, now);
         Some(out)
     }
 
     fn mark_lost(&mut self, i: usize) {
+        if self.full_since.is_none() && self.limits.line != Line::Unknown {
+            // Where packets queue up, they get lost when the queue is full. That is not what a
+            // line does that drops what is over a rate: there nothing has to wait.
+            let (at, len, saved) = (self.sent[i].at, self.sent[i].len(), self.sent[i].saved);
+            self.with_limit(|limit| limit.note(at, len, true, saved));
+        }
         let s = &mut self.sent[i];
         s.state = State::Lost;
         self.on_the_way = self.on_the_way.saturating_sub(s.len());
@@ -1626,6 +3055,7 @@ impl Control {
             }
         }
         self.count_losses(now);
+        self.judge(now);
     }
 
     fn tell(&self) -> u8 {
@@ -1695,6 +3125,11 @@ impl Control {
     }
 
     fn arrived(&mut self, i: usize, now: Instant) {
+        match self.sent.get(i).map(|s| (s.state, s.at, s.len(), s.saved)).filter(|_| self.limits.line != Line::Unknown) {
+            Some((State::OnTheWay, at, len, saved)) => self.with_limit(|limit| limit.note(at, len, false, saved)),
+            Some((State::Lost, at, ..)) => self.with_limit(|limit| limit.not_lost(at)),
+            _ => {}
+        }
         let Some(s) = self.sent.get_mut(i) else {
             return;
         };
@@ -1730,7 +3165,7 @@ impl Control {
         // Confirmations come in batches; the time it took to send is then the honest measure.
         let over = now.saturating_duration_since(then).max(sending).max(rtt_min).as_secs_f64();
         let rate = (self.delivered - delivered_then) as f64 / over;
-        if !app_limited || rate >= self.rate() {
+        if !app_limited || rate >= self.measured() {
             while self.rates.back().map_or(false, |r| r.1 <= rate) {
                 self.rates.pop_back();
             }
@@ -1740,8 +3175,8 @@ impl Control {
             }
         }
         if new_round && !self.filled && !app_limited {
-            if self.rate() >= self.full_rate * 1.25 {
-                self.full_rate = self.rate();
+            if self.measured() >= self.full_rate * 1.25 {
+                self.full_rate = self.measured();
                 self.full_rounds = 0;
             } else {
                 self.full_rounds += 1;
@@ -2472,6 +3907,9 @@ impl Link {
             }
             None => line += "; an older version there",
         }
+        if let Some(limit) = c.limited {
+            line += &format!("; the line drops what is over a rate, {:.0} kB/s for this connection", limit / 1024.0);
+        }
         line
     }
 
@@ -2581,16 +4019,26 @@ impl Link {
                     }
                     // The library keeps what it is given for itself, so it gets a copy.
                     let kept = Bytes::copy_from_slice(&datagram);
-                    let rebuilt = {
+                    let (rebuilt, limit) = {
                         let mut c = self.lock();
                         let now_in = Instant::now();
                         c.on_input(&kept, now_in);
-                        if kept[12] == FLAG_REPAIR {
+                        let rebuilt = if kept[12] == FLAG_REPAIR {
                             c.on_repair(kept.clone(), now_in)
                         } else {
                             c.solve(&kept, now_in)
-                        }
+                        };
+                        (rebuilt, std::mem::take(&mut c.limit_news))
                     };
+                    for news in limit {
+                        let (what, rate) = match news {
+                            News::Tried(rate) => ("a good part is lost as on a line that drops what is over a rate; trying", rate),
+                            News::Taken(rate) => ("the losses went away with it; for now the line is taken to drop what is over", rate),
+                            News::Proved(rate) => ("the line drops what is over", rate),
+                            News::Gone(rate) => ("not such a line after all, or not used for long; no longer held to", rate),
+                        };
+                        log::info!("UDP with {}: {} {:.0} kB/s", self.peer, what, rate / 1024.0);
+                    }
                     let mut gone = kept[12] != FLAG_REPAIR && input.send(datagram.into()).await.is_err();
                     for datagram in rebuilt {
                         gone |= input.send(datagram.into()).await.is_err();
@@ -2684,7 +4132,7 @@ impl Drop for LinkStream {
 //! connection per address. After the greeting it is a relay connection like any other: the same
 //! key, block list, limits and pairing apply.
 
-use crate::zy_link::{self, Limits, Net, HEADER_LEN};
+use crate::zy_link::{self, Limits, Line, Net, HEADER_LEN};
 use async_speed_limit::Limiter;
 use hbb_common::{
     bytes::BytesMut,
@@ -2720,12 +4168,15 @@ const GREETING_TIMEOUT: Duration = Duration::from_secs(8);
 const INBOX: usize = 1024;
 const RECEIVE_BUFFER: usize = 4 * 1024 * 1024;
 /// The server's own line is narrow and shared, so what goes beyond the data itself is kept to
-/// input and other small things.
+/// input and other small things. And rented servers have lines that drop whatever is over the
+/// rate that was paid for: all connections go out over that one line, so how much it lets
+/// through is found out for all of them together.
 const LIMITS: Limits = Limits {
     extra: 64_000.0,
     extra_part: 0.0,
     first_window: 48 * 1024,
     greet_twice: false,
+    line: Line::Shared,
 };
 
 pub async fn bind(bind_addr: Option<IpAddr>, port: u16) -> ResultType<Arc<UdpSocket>> {
