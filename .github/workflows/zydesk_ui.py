@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 改动脚本（版本 20）。
+"""ZyDesk 改动脚本（版本 21）。
 
 编译时由 my-windows-build.yml 调用，直接修改官方源码：
   1. 主色从蓝色改成青绿色
@@ -228,6 +228,30 @@
        AV1。以前帧率设到 120 时，AV1 每张要在 10 毫秒内压完，压不完就换显卡，跨国中转时正好
        撞上上面的问题。线路宽的（局域网、直连的宽带）和以前一样
      - 日志里多了 decoder: 开头的几行：放不下了、要了完整画面、过了多久又接上、中间少了几张
+ 38. （版本 21）截图之后不再卡住十几秒（大的剪贴板内容分块发）：
+     - 实测的经过（1.0.22，同时连着两台电脑，经 3 Mbps 的服务器中转）：在主控电脑上截一张图，
+       两个远程都卡住十几秒，连欧洲的那个还断开重连了一次。截图在剪贴板里，剪贴板一变，软件
+       就把它整个发给每一个连着的远程：一张 1812×770 的截图，原始像素压缩后 1.8 MB，另带一份
+       PNG 1.4 MB，一共 3.2 MB，作为一条消息发出去
+     - 这条消息和键盘、鼠标、“画面收到了”的应答走同一条通道，排在它后面的都要等它传完。
+       被控端收不到应答就不再发新画面，于是画面停住；超过 30 秒，被控端当作断线，把连接
+       关掉。反过来也一样：在被控电脑上复制一张大图，它排在画面前面，画面要等它传完
+     - 现在超过 32 kB 的剪贴板内容切成 16 kB 一块，发一块、对方答一声，没答复的最多两块
+       （两台电脑离得近、往返不到 100 毫秒时一块）。每发一块，就轮到别的事情：读对方发来
+       的画面、发键盘鼠标、发画面。两个方向都是这样（src/zy_parts.rs 的 Lane）
+     - 图片只发一份：对方是 Windows 或 Linux 时 PNG 不发了，对方会用原始像素自己生成一份，
+       粘贴出来和以前一样。原始像素先把每一行写成“和上一行的差”再压缩，照片、壁纸类的画面
+       能小一半，文字类的差不多，哪种小用哪种。上面那张截图从 3.2 MB 降到 1.4 MB
+     - 主控端：一个远程窗口超过 3 分钟没有动过鼠标键盘，大的剪贴板内容先不发给它，等在
+       这个窗口里一动鼠标或按键再发。文字这样的小内容照旧立刻发给所有窗口
+     - 新的剪贴板内容会顶掉还没发完的旧内容
+     - 只在两边都是这一版时才这样做（登录时互相告知）；对方是旧版本时，除了不再多发那份
+       PNG，和以前完全一样
+     - 模拟线路上的结果（单程 100 毫秒、丢包 18%、出口 3 Mbps，被控电脑的屏幕一直在滚动，
+       复制一张 1920×1080 的壁纸类截图）：以前画面当即停住，30 秒后连接被关掉；现在画面
+       照常（每秒 25 张上下），截图 15 到 17 秒传到，其间键鼠的延迟大多在 0.21 到 0.28 秒。
+       网页类截图（以前 894 kB，现在 263 kB）3 秒多传到
+     - 日志里多了 parts: 开头的几行：多大、分了几块、多久传到、是不是在等窗口被使用
 
 每一处都是“找到原文 -> 换成新文”。原文找不到、或者次数不对时，脚本会报错停下，
 不会编出改了一半的东西。它只改这次编译用的临时副本，不改仓库里的源码。
@@ -249,7 +273,7 @@ import os
 import re
 import sys
 
-UI_VERSION = "20"
+UI_VERSION = "21"
 
 ROOT = os.environ.get("ZY_ROOT", ".")
 
@@ -298,6 +322,8 @@ SC_AOM = "libs/scrap/src/common/aom.rs"
 OVERLAY = "flutter/lib/common/widgets/overlay.dart"
 RS_REFRESH = "src/server/video_service/static_refresh.rs"
 RS_CONN = "src/server/connection.rs"
+RS_CLIP = "src/clipboard.rs"
+RS_PROTO = "libs/base/protos/message.proto"
 CONSTS = "flutter/lib/consts.dart"
 BUILD_PY = "build.py"
 # 官方的子仓库。只检查界面代码的那个任务不下载它，那时这一处跳过（见 main）
@@ -5817,12 +5843,13 @@ patch(BUILD_PY, "编译前，先改好显卡编码器的库", r"""    if not ski
 """)
 
 
-# ---------------------------------------------------------------- 9k. 直连更顺，延迟不突然变高，跨国更顺，滑动不糊，更多网络能直连，解码不再整场降级（版本 14 到 20）
+# ---------------------------------------------------------------- 9k. 直连更顺，延迟不突然变高，跨国更顺，滑动不糊，更多网络能直连，解码不再整场降级，大的剪贴板分块发（版本 14 到 21）
 #
 # 传输的部分在 src/zy_link.rs 和 src/zy_relay.rs 里；线路能传多少、一张画面可以多大、什么时候
 # 显示，在 src/zy_smooth.rs 的 Flow、Line 和 Play 里；AV1 的每张画面多清楚，在 src/zy_sharp.rs
 # 里；显卡编码器的那一半在 res/zy_encoder.py 里。这里是把它们接到原来的代码上，再加上处理器
-# 压缩的 VP9 和 AV1。经过路由器的直连在 src/zy_punch.rs 和 src/zy_router.rs 里。
+# 压缩的 VP9 和 AV1。经过路由器的直连在 src/zy_punch.rs 和 src/zy_router.rs 里。大的剪贴板
+# 内容分块发，在 src/zy_parts.rs 里。
 
 patch(RS_QOS, "延迟不突然变高：每个控制端的线路能传多少（一）", r"""    record: bool,
     joined_at: Option<Instant>, // set by on_connection_open; the start-up guard's clock
@@ -7326,6 +7353,303 @@ patch(RS_VIDEO, "被控端：线路窄的时候不把 AV1 换成显卡编码（�
 
 patch(RS_VIDEO, "被控端：线路窄的时候不把 AV1 换成显卡编码（三）", r"""                    && crate::zy_smooth::rested(rested)
 """, r"""                    && crate::zy_smooth::rested(rested, line.tight())
+""")
+
+patch(RS_PROTO, "协议：剪贴板图片可以按“和上一行的差”来传；长消息分块", r"""  // Special format name, only used when format is Special.
+  string special_name = 6;
+}
+
+message MultiClipboards { repeated Clipboard clipboards = 1; }
+""", r"""  // Special format name, only used when format is Special.
+  string special_name = 6;
+  // ZyDesk: a picture whose rows are differences to the row above (src/zy_parts.rs).
+  bool zy_rows = 1001;
+}
+
+message MultiClipboards { repeated Clipboard clipboards = 1; }
+
+// ZyDesk: one part of a long message, and the answer to it (src/zy_parts.rs).
+message ZyPart {
+  uint32 id = 1;
+  uint32 index = 2;
+  uint32 count = 3;
+  bytes data = 4;
+}
+
+message ZyPartAnswer {
+  uint32 id = 1;
+  uint32 index = 2;
+}
+""")
+
+patch(RS_PROTO, "协议：登录时说明自己支持什么（主控端）", r"""  bytes trusted_device_v2_token = 18;
+  bool trusted_device_v2_supported = 19;
+}
+""", r"""  bytes trusted_device_v2_token = 18;
+  bool trusted_device_v2_supported = 19;
+  // ZyDesk: what this program can take (src/zy_parts.rs).
+  uint32 zy_can = 1001;
+}
+""")
+
+patch(RS_PROTO, "协议：登录成功时说明自己支持什么（被控端）", r"""  string platform_additions = 12;
+  WindowsSessions windows_sessions = 13;
+}
+""", r"""  string platform_additions = 12;
+  WindowsSessions windows_sessions = 13;
+  // ZyDesk: what this program can take (src/zy_parts.rs).
+  uint32 zy_can = 1001;
+}
+""")
+
+patch(RS_PROTO, "协议：分块和它的回答", r"""    uint64 request_cursor_data = 39;
+  }
+}
+""", r"""    uint64 request_cursor_data = 39;
+    // ZyDesk: src/zy_parts.rs.
+    ZyPart zy_part = 1001;
+    ZyPartAnswer zy_part_answer = 1002;
+  }
+}
+""")
+
+patch(RS_LIB, "新文件：长消息分块", r"""mod zy_link;
+mod zy_punch;
+""", r"""mod zy_link;
+mod zy_parts;
+mod zy_punch;
+""")
+
+patch(RS_CLIP, "剪贴板：收到按“和上一行的差”传来的图片，先还原", r"""                let (width, height) =
+                    super::valid_rgba_dimensions(clipboard.width, clipboard.height, data.len())?;
+                Some(ClipboardData::Image(arboard::ImageData::rgba(
+""", r"""                let (width, height) =
+                    super::valid_rgba_dimensions(clipboard.width, clipboard.height, data.len())?;
+                // ZyDesk: the rows came as differences to the row above (zy_parts.rs).
+                let mut data = data;
+                if clipboard.zy_rows {
+                    crate::zy_parts::rows_back(&mut data, width);
+                }
+                Some(ClipboardData::Image(arboard::ImageData::rgba(
+""")
+
+patch(RS_CLIENT, "主控端：登录时说明自己能分块接收", r"""            os_login,
+            hwid,
+            avatar,
+            ..Default::default()
+        };
+        if self.skips_saved_password() {
+""", r"""            os_login,
+            hwid,
+            avatar,
+            // ZyDesk: see zy_parts.rs.
+            zy_can: crate::zy_parts::CAN,
+            ..Default::default()
+        };
+        if self.skips_saved_password() {
+""")
+
+patch(RS_LOOP, "主控端：长的剪贴板分块发（一）状态", r"""    cursor_dedupe: CursorDedupe,
+    trusted_device: crate::trusted_devices::client::Session,
+}
+""", r"""    cursor_dedupe: CursorDedupe,
+    trusted_device: crate::trusted_devices::client::Session,
+    // ZyDesk: long messages in parts (zy_parts.rs).
+    zy_lane: crate::zy_parts::Lane,
+}
+""")
+
+patch(RS_LOOP, "主控端：长的剪贴板分块发（二）初始值", r"""            cursor_dedupe: Default::default(),
+            trusted_device: Default::default(),
+        }
+    }
+""", r"""            cursor_dedupe: Default::default(),
+            trusted_device: Default::default(),
+            zy_lane: Default::default(),
+        }
+    }
+""")
+
+patch(RS_LOOP, "主控端：长的剪贴板分块发（三）登录成功时记下对方支持什么", r"""                        let peer_version = pi.version.clone();
+                        let peer_platform = pi.platform.clone();
+                        self.set_peer_info(&pi);
+""", r"""                        let peer_version = pi.version.clone();
+                        let peer_platform = pi.platform.clone();
+                        // ZyDesk: what the other side can take (zy_parts.rs). Only a session that
+                        // works at the desktop has a clipboard.
+                        self.zy_lane.begin(
+                            if self.handler.is_default() { pi.zy_can } else { 0 },
+                            &peer_platform,
+                            true,
+                            std::time::Instant::now(),
+                        );
+                        self.set_peer_info(&pi);
+""")
+
+patch(RS_LOOP, "主控端：长的剪贴板分块发（四）连接刚建立时的那一份", r"""                if let Some(msg) = msg {
+                    allow_err!(peer.send(&msg).await);
+                }
+            }
+            Data::Message(msg) => {
+""", r"""                // ZyDesk: a long one goes in parts (zy_parts.rs).
+                let msg = msg.and_then(|msg| self.zy_lane.outgoing(msg, std::time::Instant::now()));
+                if let Some(msg) = msg {
+                    allow_err!(peer.send(&msg).await);
+                }
+            }
+            Data::Message(msg) => {
+""")
+
+patch(RS_LOOP, "主控端：长的剪贴板分块发（五）平时的", r"""                    _ => {}
+                }
+                allow_err!(peer.send(&msg).await);
+            }
+            Data::SendFiles((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
+""", r"""                    _ => {}
+                }
+                // ZyDesk: a long clipboard goes in parts, and waits for a window that is in use
+                // (zy_parts.rs). It used to be written here in one piece, in front of the keys,
+                // the mouse and the answers to the other side, which then sent no more pictures:
+                // nothing moved for ten seconds and more.
+                if self.zy_lane.keeps() && !self.handler.is_text_clipboard_required() {
+                    self.zy_lane.forget();
+                }
+                if let Some(msg) = self.zy_lane.outgoing(msg, std::time::Instant::now()) {
+                    allow_err!(peer.send(&msg).await);
+                }
+            }
+            Data::SendFiles((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
+""")
+
+patch(RS_LOOP, "主控端：长的剪贴板分块发（六）一块一块地发，和别的事情轮着来", r"""                        _ = self.timer.tick() => {
+                            if last_recv_time.elapsed() >= SEC30 {
+""", r"""                        // ZyDesk: the next part of a long clipboard (zy_parts.rs).
+                        _ = std::future::ready(()), if self.zy_lane.has_part() => {
+                            if let Some(part) = self.zy_lane.part() {
+                                allow_err!(peer.send(&part).await);
+                            }
+                        }
+                        _ = self.timer.tick() => {
+                            if last_recv_time.elapsed() >= SEC30 {
+""")
+
+patch(RS_LOOP, "主控端：对方分块发来的剪贴板，收齐了再处理", r"""        if let Ok(msg_in) = Message::parse_from_bytes(&data) {
+            match msg_in.union {
+                Some(message::Union::VideoFrame(vf)) => {
+""", r"""        if let Ok(msg_in) = Message::parse_from_bytes(&data) {
+            // ZyDesk: a long clipboard comes in parts (zy_parts.rs).
+            let msg_in = match self.zy_lane.incoming(msg_in, std::time::Instant::now()) {
+                crate::zy_parts::Incoming::Pass(msg) => msg,
+                crate::zy_parts::Incoming::Answer(answer) => {
+                    allow_err!(peer.send(&answer).await);
+                    return true;
+                }
+                crate::zy_parts::Incoming::Whole(answer, msg) => {
+                    allow_err!(peer.send(&answer).await);
+                    msg
+                }
+                crate::zy_parts::Incoming::Nothing => return true,
+            };
+            match msg_in.union {
+                Some(message::Union::VideoFrame(vf)) => {
+""")
+
+patch(RS_CONN, "被控端：长的剪贴板分块发（一）状态", r"""    zy_flow: crate::zy_smooth::Flow,
+""", r"""    zy_flow: crate::zy_smooth::Flow,
+    // ZyDesk: long messages in parts (zy_parts.rs).
+    zy_lane: crate::zy_parts::Lane,
+""")
+
+patch(RS_CONN, "被控端：长的剪贴板分块发（二）初始值", r"""            zy_flow: Default::default(),
+""", r"""            zy_flow: Default::default(),
+            zy_lane: Default::default(),
+""")
+
+patch(RS_CONN, "被控端：长的剪贴板分块发（三）登录成功时记下对方支持什么", r"""        self.authorized = true;
+        self.unauthorized_id = None;
+""", r"""        self.authorized = true;
+        self.unauthorized_id = None;
+        // ZyDesk: what the other side can take (zy_parts.rs).
+        self.zy_lane.begin(
+            self.lr.zy_can,
+            &self.lr.my_platform,
+            false,
+            std::time::Instant::now(),
+        );
+""")
+
+patch(RS_CONN, "被控端：登录成功时说明自己能分块接收", r"""            username: username.clone(),
+            version: VERSION.to_owned(),
+            ..Default::default()
+        };
+""", r"""            username: username.clone(),
+            version: VERSION.to_owned(),
+            // ZyDesk: see zy_parts.rs.
+            zy_can: crate::zy_parts::CAN,
+            ..Default::default()
+        };
+""")
+
+patch(RS_CONN, "被控端：长的剪贴板分块发（四）一块一块地发，和画面轮着来", r"""                    let msg: &Message = &msg;
+                    conn.zy_flow.passed(msg.compute_size() as _);
+                    if let Err(err) = conn.stream.send(msg).await {
+                        conn.on_close(&err.to_string(), true).await;
+                        break;
+                    }
+                },
+""", r"""                    // ZyDesk: a long clipboard goes in parts, between the pictures (zy_parts.rs).
+                    // Written here in one piece, it stood in front of the pictures until it was
+                    // through the line, and nothing was read meanwhile.
+                    let Some(msg) = conn.zy_lane.outgoing_shared(msg, std::time::Instant::now()) else {
+                        continue;
+                    };
+                    let msg: &Message = &msg;
+                    conn.zy_flow.passed(msg.compute_size() as _);
+                    if let Err(err) = conn.stream.send(msg).await {
+                        conn.on_close(&err.to_string(), true).await;
+                        break;
+                    }
+                },
+                // ZyDesk: the next part of a long clipboard.
+                _ = std::future::ready(()), if conn.zy_lane.has_part() => {
+                    conn.zy_lane.round_trip(conn.network_delay);
+                    if let Some(part) = conn.zy_lane.part() {
+                        conn.zy_flow.passed(part.compute_size() as _);
+                        if let Err(err) = conn.stream.send(&part).await {
+                            conn.on_close(&err.to_string(), true).await;
+                            break;
+                        }
+                    }
+                },
+""")
+
+patch(RS_CONN, "被控端：对方分块发来的剪贴板，收齐了再处理", r"""            if let Some(message) = self.authorized_scope_violation(&msg) {
+                return self.handle_authorized_scope_violation(message).await;
+            }
+        }
+        // After handling CloseReason messages, proceed to process other message types
+""", r"""            if let Some(message) = self.authorized_scope_violation(&msg) {
+                return self.handle_authorized_scope_violation(message).await;
+            }
+        }
+        // ZyDesk: a long clipboard comes in parts (zy_parts.rs).
+        let msg = if self.authorized {
+            match self.zy_lane.incoming(msg, std::time::Instant::now()) {
+                crate::zy_parts::Incoming::Pass(msg) => msg,
+                crate::zy_parts::Incoming::Answer(answer) => {
+                    self.send(answer).await;
+                    return true;
+                }
+                crate::zy_parts::Incoming::Whole(answer, msg) => {
+                    self.send(answer).await;
+                    msg
+                }
+                crate::zy_parts::Incoming::Nothing => return true,
+            }
+        } else {
+            msg
+        };
+        // After handling CloseReason messages, proceed to process other message types
 """)
 
 
@@ -10008,6 +10332,941 @@ impl Drop for LinkStream {
     fn drop(&mut self) {
         self.link.lock().closing = true;
         self.link.changed.notify_one();
+    }
+}
+''',
+    "src/zy_parts.rs": r'''//! ZyDesk: a long message goes in parts.
+//!
+//! What was seen (2027-01-02, 1.0.22, two sessions over a relay of 3 Mbit/s): after every
+//! screenshot on the controlling computer both sessions stood still for ten seconds and more, and
+//! then the decoder found more pictures waiting than it has room for. The screenshot was on the
+//! clipboard, and the clipboard goes to every session at once, as one message: the picture as raw
+//! pixels and as PNG, 3.2 MB for a screenshot of 1812 x 770. Both ends write a message to the
+//! connection from the loop that also reads it, and wait there until it is written. So nothing
+//! was read, no picture and no answer, until those megabytes had gone through the line, and the
+//! keys and the mouse waited behind them. The other way round it is the same: a picture copied on
+//! the controlled computer stands in front of the pictures of its screen.
+//!
+//! So a clipboard that is long is cut into parts. The loop sends one part at a time, as one of
+//! the things it chooses between, and the other side answers each part; no more than `AHEAD`
+//! parts are on their way unanswered. Whatever else is to be sent or read is never more than
+//! those few parts behind, on any kind of connection. A newer clipboard takes the place of one
+//! that is still on its way.
+//!
+//! And less is sent. The other side makes its own PNG from the raw pixels (Windows and Linux do),
+//! so the PNG stays here. The raw pixels are packed after each row has been written as its
+//! difference to the row above, where that is smaller: photographs and wallpapers pack to half of
+//! what they did, text about the same. A window in which nobody has moved the mouse or pressed a
+//! key for some minutes gets a long clipboard only when somebody does.
+//!
+//! Only between two programs that say they can (`zy_can`, sent with the login and its answer):
+//! an older program gets what it always got, in the same way.
+
+use base::message_proto::{
+    message, misc, Clipboard, ClipboardFormat, Message, Misc, ZyPart, ZyPartAnswer,
+};
+use hbb_common::{
+    compress::{compress, decompress},
+    log,
+    protobuf::Message as _,
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// `zy_can`: long messages are taken in parts.
+pub const PARTS: u32 = 1;
+/// `zy_can`: pictures are taken with their rows as differences.
+pub const ROWS: u32 = 2;
+/// What this program can take.
+pub const CAN: u32 = PARTS | ROWS;
+
+/// The bytes of one part.
+const PART: usize = 16 * 1024;
+/// What is longer goes in parts. Up to here a message is written in one piece, in its place
+/// between the others, as it always was: a third of a second on the slowest line.
+const LONG: usize = 2 * PART;
+/// Parts on their way without an answer. More of them only make the line busier for longer:
+/// whatever else is sent meanwhile waits behind them, a tenth of a second for each at 160 kB/s.
+const AHEAD: u32 = 2;
+/// With a round trip of the session shorter than this (ms), one part at a time is enough: the
+/// answer is back before the next one could have left anyway. Far away, the second part goes
+/// while the answer to the first is still on its way.
+const NEAR: u32 = 100;
+/// The longest part that is taken.
+const PART_MOST: usize = 4 * PART;
+/// The longest message that is put together: what the pixels of a clipboard may unpack to.
+const MOST: usize = 256 << 20;
+/// A window without mouse or key for this long is not in use. Long enough that somebody who
+/// goes to and fro between two windows finds in each what was copied in the other.
+const UNUSED: Duration = Duration::from_secs(180);
+/// Pictures smaller than this are left as they are.
+const SMALL: usize = 4096;
+
+/// What `Lane::incoming` makes of a message.
+pub enum Incoming {
+    /// Not for this module: to be handled as always.
+    Pass(Message),
+    /// A part was taken: this is to be sent back.
+    Answer(Message),
+    /// The last part was taken: this is to be sent back, and the whole message handled.
+    Whole(Message, Message),
+    /// Nothing to do.
+    Nothing,
+}
+
+struct Out {
+    id: u32,
+    data: Vec<u8>,
+    count: u32,
+    /// The next part to send.
+    next: u32,
+    /// How many parts the other side has.
+    answered: u32,
+    since: Instant,
+}
+
+struct In {
+    id: u32,
+    count: u32,
+    got: u32,
+    data: Vec<u8>,
+    since: Instant,
+}
+
+/// The long messages of one connection, both ways.
+#[derive(Default)]
+pub struct Lane {
+    /// What the other side can take.
+    can: u32,
+    /// The other side makes its own PNG from raw pixels.
+    light: bool,
+    /// This is the controlling side: a window that is not in use waits.
+    viewer: bool,
+    out: Option<Out>,
+    ids: u32,
+    inn: Option<In>,
+    /// When the mouse or a key was last sent.
+    used: Option<Instant>,
+    /// A long clipboard for a window that is not in use.
+    kept: Option<Vec<u8>>,
+    /// The round trip of the session in ms, as the controlled side measures it.
+    round_trip: Option<u32>,
+}
+
+impl Lane {
+    /// A connection has logged in. `can` is what the other side said with it.
+    pub fn begin(&mut self, can: u32, platform: &str, viewer: bool, now: Instant) {
+        *self = Lane {
+            can,
+            light: platform == "Windows" || platform == "Linux",
+            viewer,
+            used: Some(now),
+            ids: self.ids,
+            ..Default::default()
+        };
+        if can & PARTS != 0 {
+            log::info!("parts: the other side takes a long clipboard in parts");
+        }
+    }
+
+    /// A message of the controlling side on its way out. `None`: it is taken care of here.
+    pub fn outgoing(&mut self, msg: Message, now: Instant) -> Option<Message> {
+        match &msg.union {
+            Some(message::Union::Clipboard(_)) | Some(message::Union::MultiClipboards(_)) => {
+                self.clipboard_out(msg, now)
+            }
+            Some(message::Union::MouseEvent(_))
+            | Some(message::Union::KeyEvent(_))
+            | Some(message::Union::PointerDeviceEvent(_)) => {
+                self.used = Some(now);
+                if let Some(bytes) = self.kept.take() {
+                    self.start(bytes, now);
+                }
+                Some(msg)
+            }
+            _ => Some(msg),
+        }
+    }
+
+    /// A message of the controlled side on its way out, which other connections get too.
+    pub fn outgoing_shared(&mut self, msg: Arc<Message>, now: Instant) -> Option<Arc<Message>> {
+        match &msg.union {
+            Some(message::Union::Clipboard(_)) | Some(message::Union::MultiClipboards(_)) => self
+                .clipboard_out(Message::clone(&msg), now)
+                .map(Arc::new),
+            _ => Some(msg),
+        }
+    }
+
+    fn clipboard_out(&mut self, mut msg: Message, now: Instant) -> Option<Message> {
+        // Whatever is on its way or waiting is older than this.
+        self.out = None;
+        self.kept = None;
+        adapt(&mut msg, self.can & ROWS != 0, self.light);
+        if self.can & PARTS == 0 || msg.compute_size() as usize <= LONG {
+            return Some(msg);
+        }
+        let Ok(bytes) = msg.write_to_bytes() else {
+            return Some(msg);
+        };
+        let unused = self
+            .used
+            .map_or(true, |used| now.saturating_duration_since(used) > UNUSED);
+        if self.viewer && unused {
+            log::info!(
+                "parts: a clipboard of {} kB waits until this window is used",
+                bytes.len() / 1024
+            );
+            self.kept = Some(bytes);
+        } else {
+            self.start(bytes, now);
+        }
+        None
+    }
+
+    fn start(&mut self, data: Vec<u8>, now: Instant) {
+        self.ids = self.ids.wrapping_add(1);
+        let count = ((data.len() + PART - 1) / PART) as u32;
+        log::info!(
+            "parts: a clipboard of {} kB goes in {} parts",
+            data.len() / 1024,
+            count
+        );
+        self.out = Some(Out {
+            id: self.ids,
+            data,
+            count,
+            next: 0,
+            answered: 0,
+            since: now,
+        });
+    }
+
+    /// The round trip of the session, where this side measures it itself.
+    pub fn round_trip(&mut self, ms: u32) {
+        if ms > 0 {
+            self.round_trip = Some(ms);
+        }
+    }
+
+    fn ahead(&self) -> u32 {
+        match self.round_trip {
+            Some(ms) if ms < NEAR => 1,
+            _ => AHEAD,
+        }
+    }
+
+    /// A long clipboard waits for its window to be used.
+    pub fn keeps(&self) -> bool {
+        self.kept.is_some()
+    }
+
+    /// The clipboard is not to go to the other side any more: what waits is dropped.
+    pub fn forget(&mut self) {
+        self.kept = None;
+    }
+
+    /// There is a part that may be sent now.
+    pub fn has_part(&self) -> bool {
+        self.out.as_ref().map_or(false, |out| {
+            out.next < out.count && out.next - out.answered < self.ahead()
+        })
+    }
+
+    /// The next part, as the message to send.
+    pub fn part(&mut self) -> Option<Message> {
+        if !self.has_part() {
+            return None;
+        }
+        let out = self.out.as_mut()?;
+        let from = out.next as usize * PART;
+        let to = (from + PART).min(out.data.len());
+        let part = ZyPart {
+            id: out.id,
+            index: out.next,
+            count: out.count,
+            data: out.data[from..to].to_vec().into(),
+            ..Default::default()
+        };
+        out.next += 1;
+        let mut misc = Misc::new();
+        misc.set_zy_part(part);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        Some(msg)
+    }
+
+    fn answered(&mut self, id: u32, index: u32, now: Instant) {
+        let Some(out) = self.out.as_mut() else {
+            return;
+        };
+        if out.id != id || index >= out.next {
+            return;
+        }
+        out.answered = out.answered.max(index + 1);
+        if out.answered >= out.count {
+            log::info!(
+                "parts: the clipboard of {} kB is over there after {} ms",
+                out.data.len() / 1024,
+                now.saturating_duration_since(out.since).as_millis()
+            );
+            self.out = None;
+        }
+    }
+
+    /// A message that has come in.
+    pub fn incoming(&mut self, mut msg: Message, now: Instant) -> Incoming {
+        match &mut msg.union {
+            Some(message::Union::Misc(misc)) => match &mut misc.union {
+                Some(misc::Union::ZyPart(part)) => {
+                    let part = std::mem::take(part);
+                    self.take(part, now)
+                }
+                Some(misc::Union::ZyPartAnswer(answer)) => {
+                    let (id, index) = (answer.id, answer.index);
+                    self.answered(id, index, now);
+                    Incoming::Nothing
+                }
+                _ => Incoming::Pass(msg),
+            },
+            Some(message::Union::TestDelay(delay)) => {
+                // The controlled side says every second what round trip it has measured.
+                if self.viewer && !delay.from_client {
+                    let ms = delay.last_delay;
+                    self.round_trip(ms);
+                }
+                Incoming::Pass(msg)
+            }
+            Some(message::Union::Clipboard(_)) | Some(message::Union::MultiClipboards(_)) => {
+                // A newer one that was short: what was being put together is out of date.
+                self.inn = None;
+                Incoming::Pass(msg)
+            }
+            _ => Incoming::Pass(msg),
+        }
+    }
+
+    fn take(&mut self, part: ZyPart, now: Instant) -> Incoming {
+        let fits = !part.data.is_empty() && part.data.len() <= PART_MOST;
+        if part.index == 0 {
+            // A new long message; one that was being put together is given up.
+            self.inn = None;
+            if !fits || part.count == 0 || part.count as usize > MOST / PART + 1 {
+                return Incoming::Nothing;
+            }
+            self.inn = Some(In {
+                id: part.id,
+                count: part.count,
+                got: 0,
+                data: Vec::new(),
+                since: now,
+            });
+        }
+        // What does not follow on is left without an answer: the sender goes no further.
+        let follows = self.inn.as_ref().map_or(false, |inn| {
+            fits && part.id == inn.id
+                && part.index == inn.got
+                && part.count == inn.count
+                && inn.data.len() + part.data.len() <= MOST
+        });
+        if !follows {
+            if self.inn.take().is_some() {
+                log::warn!("parts: a part does not follow on the ones before, the message is given up");
+            }
+            return Incoming::Nothing;
+        }
+        let Some(inn) = self.inn.as_mut() else {
+            return Incoming::Nothing;
+        };
+        inn.data.extend_from_slice(&part.data);
+        inn.got += 1;
+        let mut misc = Misc::new();
+        misc.set_zy_part_answer(ZyPartAnswer {
+            id: part.id,
+            index: part.index,
+            ..Default::default()
+        });
+        let mut answer = Message::new();
+        answer.set_misc(misc);
+        if inn.got < inn.count {
+            return Incoming::Answer(answer);
+        }
+        let Some(inn) = self.inn.take() else {
+            return Incoming::Answer(answer);
+        };
+        // Nothing but a clipboard comes this way.
+        match Message::parse_from_bytes(&inn.data) {
+            Ok(whole)
+                if matches!(
+                    whole.union,
+                    Some(message::Union::Clipboard(_)) | Some(message::Union::MultiClipboards(_))
+                ) =>
+            {
+                log::info!(
+                    "parts: a clipboard of {} kB has arrived in {} parts after {} ms",
+                    inn.data.len() / 1024,
+                    inn.count,
+                    now.saturating_duration_since(inn.since).as_millis()
+                );
+                Incoming::Whole(answer, whole)
+            }
+            _ => {
+                log::warn!("parts: what arrived in parts is not a clipboard, it is left out");
+                Incoming::Answer(answer)
+            }
+        }
+    }
+}
+
+/// Makes a clipboard what the other side takes best: one picture, not two, and its rows as
+/// differences if the other side knows them (`rows`), as they were if it does not.
+fn adapt(msg: &mut Message, rows: bool, light: bool) {
+    let Some(message::Union::MultiClipboards(multi)) = &mut msg.union else {
+        return;
+    };
+    let is = |c: &Clipboard, format: ClipboardFormat| c.format.enum_value() == Ok(format);
+    let list = &mut multi.clipboards;
+    if light && list.iter().any(|c| is(c, ClipboardFormat::ImageRgba)) {
+        list.retain(|c| !is(c, ClipboardFormat::ImagePng));
+    }
+    list.retain_mut(|c| {
+        if !is(c, ClipboardFormat::ImageRgba) {
+            return true;
+        }
+        if rows && !c.zy_rows {
+            rows_on(c);
+            true
+        } else if !rows && c.zy_rows {
+            // One that this program got with its rows as differences and now passes on.
+            rows_off(c)
+        } else {
+            true
+        }
+    });
+}
+
+fn pixels(c: &Clipboard) -> Option<Vec<u8>> {
+    let raw = if c.compress {
+        decompress(&c.content)
+    } else {
+        c.content.to_vec()
+    };
+    let width = usize::try_from(c.width).ok()?;
+    let height = usize::try_from(c.height).ok()?;
+    let len = width.checked_mul(height)?.checked_mul(4)?;
+    (len > 0 && raw.len() == len).then_some(raw)
+}
+
+fn rows_on(c: &mut Clipboard) {
+    if c.content.len() < SMALL {
+        return;
+    }
+    let Some(mut raw) = pixels(c) else {
+        return;
+    };
+    rows_up(&mut raw, c.width as usize);
+    let packed = compress(&raw);
+    // Worth it from a twentieth less.
+    if !packed.is_empty() && packed.len() + c.content.len() / 20 < c.content.len() {
+        c.content = packed.into();
+        c.compress = true;
+        c.zy_rows = true;
+    }
+}
+
+/// `false`: the picture cannot be read, and is left out.
+fn rows_off(c: &mut Clipboard) -> bool {
+    let Some(mut raw) = pixels(c) else {
+        return false;
+    };
+    rows_back(&mut raw, c.width as usize);
+    let packed = compress(&raw);
+    if !packed.is_empty() && packed.len() < raw.len() {
+        c.content = packed.into();
+        c.compress = true;
+    } else {
+        c.content = raw.into();
+        c.compress = false;
+    }
+    c.zy_rows = false;
+    true
+}
+
+/// Writes every row of a picture of `width` pixels (4 bytes each) as its difference to the row
+/// above. What is not a whole number of rows is left as it is.
+pub fn rows_up(data: &mut [u8], width: usize) {
+    let row = width * 4;
+    if row == 0 || data.len() % row != 0 {
+        return;
+    }
+    let mut end = data.len();
+    while end >= 2 * row {
+        let (above, this) = data[end - 2 * row..end].split_at_mut(row);
+        for (t, a) in this.iter_mut().zip(above.iter()) {
+            *t = t.wrapping_sub(*a);
+        }
+        end -= row;
+    }
+}
+
+/// The other way round.
+pub fn rows_back(data: &mut [u8], width: usize) {
+    let row = width * 4;
+    if row == 0 || data.len() % row != 0 {
+        return;
+    }
+    let mut start = row;
+    while start + row <= data.len() {
+        let (above, this) = data[start - row..start + row].split_at_mut(row);
+        for (t, a) in this.iter_mut().zip(above.iter()) {
+            *t = t.wrapping_add(*a);
+        }
+        start += row;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base::message_proto::{KeyEvent, MouseEvent, MultiClipboards, TestDelay};
+
+    fn noise(len: usize, seed: u32) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(2654435761).wrapping_add(1);
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x >> 8) as u8
+            })
+            .collect()
+    }
+
+    fn text(len: usize, seed: u32) -> Message {
+        // not packed: the length is what the test says
+        let mut msg = Message::new();
+        msg.set_clipboard(Clipboard {
+            content: noise(len, seed).into(),
+            format: ClipboardFormat::Text.into(),
+            ..Default::default()
+        });
+        msg
+    }
+
+    /// A picture like a photograph: it changes slowly from row to row, with some noise.
+    fn photo(width: usize, height: usize) -> Vec<u8> {
+        let grain = noise(width * height * 4, 7);
+        let mut raw = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let i = (y * width + x) * 4;
+                raw.push(((x * 3 + y * 2) / 7) as u8 ^ (grain[i] & 3));
+                raw.push(((x + y * 5) / 9) as u8 ^ (grain[i + 1] & 3));
+                raw.push(((x * 2 + y) / 5) as u8 ^ (grain[i + 2] & 3));
+                raw.push(255);
+            }
+        }
+        raw
+    }
+
+    fn rgba(raw: &[u8], width: usize) -> Clipboard {
+        Clipboard {
+            compress: true,
+            content: compress(raw).into(),
+            width: width as _,
+            height: (raw.len() / width / 4) as _,
+            format: ClipboardFormat::ImageRgba.into(),
+            ..Default::default()
+        }
+    }
+
+    fn png(len: usize) -> Clipboard {
+        Clipboard {
+            content: noise(len, 3).into(),
+            format: ClipboardFormat::ImagePng.into(),
+            ..Default::default()
+        }
+    }
+
+    fn multi(list: Vec<Clipboard>) -> Message {
+        let mut msg = Message::new();
+        msg.set_multi_clipboards(MultiClipboards {
+            clipboards: list,
+            ..Default::default()
+        });
+        msg
+    }
+
+    fn formats(msg: &Message) -> Vec<ClipboardFormat> {
+        match &msg.union {
+            Some(message::Union::MultiClipboards(m)) => m
+                .clipboards
+                .iter()
+                .map(|c| c.format.enum_value().unwrap())
+                .collect(),
+            _ => vec![],
+        }
+    }
+
+    fn lane(can: u32, platform: &str, viewer: bool, now: Instant) -> Lane {
+        let mut lane = Lane::default();
+        lane.begin(can, platform, viewer, now);
+        lane
+    }
+
+    fn mouse() -> Message {
+        let mut msg = Message::new();
+        msg.set_mouse_event(MouseEvent::new());
+        msg
+    }
+
+    /// Carries everything from `a` to `b` and the answers back, as two loops would. Returns what
+    /// arrived whole, and the most parts that were on their way at once.
+    fn carry(a: &mut Lane, b: &mut Lane, now: Instant) -> (Vec<Message>, u32) {
+        let mut whole = vec![];
+        let mut most = 0;
+        loop {
+            let mut on_the_way = vec![];
+            while let Some(part) = a.part() {
+                on_the_way.push(part);
+            }
+            if on_the_way.is_empty() {
+                break;
+            }
+            most = most.max(on_the_way.len() as u32);
+            for part in on_the_way {
+                match b.incoming(part, now) {
+                    Incoming::Answer(answer) => assert!(matches!(a.incoming(answer, now), Incoming::Nothing)),
+                    Incoming::Whole(answer, msg) => {
+                        assert!(matches!(a.incoming(answer, now), Incoming::Nothing));
+                        whole.push(msg);
+                    }
+                    Incoming::Nothing => {}
+                    Incoming::Pass(_) => panic!("a part was passed on"),
+                }
+            }
+        }
+        (whole, most)
+    }
+
+    #[test]
+    fn a_long_clipboard_arrives_as_it_was() {
+        let now = Instant::now();
+        for len in [LONG + 1, 3 * PART, 3 * PART + 1, 10 * PART - 7, 1_500_000] {
+            let (mut a, mut b) = (lane(CAN, "Windows", false, now), lane(CAN, "Windows", true, now));
+            let msg = text(len, len as u32);
+            assert!(a.outgoing(msg.clone(), now).is_none(), "{len}");
+            assert!(a.has_part());
+            let (whole, most) = carry(&mut a, &mut b, now);
+            assert_eq!(whole, vec![msg], "{len}");
+            assert!(most <= AHEAD, "{len}: {most} on their way");
+            assert!(!a.has_part() && a.out.is_none() && b.inn.is_none());
+        }
+    }
+
+    #[test]
+    fn what_is_short_goes_as_always() {
+        let now = Instant::now();
+        let mut a = lane(CAN, "Windows", true, now);
+        let msg = text(LONG - 100, 1);
+        assert_eq!(a.outgoing(msg.clone(), now), Some(msg));
+        assert!(!a.has_part());
+        // and so does everything for a program that does not say it takes parts
+        let mut old = lane(0, "Windows", true, now);
+        let msg = text(1_000_000, 2);
+        assert_eq!(old.outgoing(msg.clone(), now), Some(msg));
+        assert!(!old.has_part());
+        // and what is no clipboard
+        let mut msg = Message::new();
+        msg.set_key_event(KeyEvent::new());
+        assert_eq!(a.outgoing(msg.clone(), now), Some(msg));
+    }
+
+    #[test]
+    fn no_more_than_two_parts_wait_for_their_answer() {
+        let now = Instant::now();
+        let mut a = lane(CAN, "Windows", false, now);
+        a.outgoing(text(20 * PART, 1), now);
+        let first = a.part().unwrap();
+        let second = a.part().unwrap();
+        assert!(!a.has_part() && a.part().is_none());
+        let mut b = lane(CAN, "Windows", true, now);
+        let Incoming::Answer(answer) = b.incoming(first, now) else { panic!() };
+        a.incoming(answer, now);
+        assert!(a.has_part());
+        let third = a.part().unwrap();
+        assert!(!a.has_part());
+        // an answer for a part that was never sent, or of another message, changes nothing
+        for (id, index) in [(a.ids, 7), (a.ids + 1, 1)] {
+            let mut misc = Misc::new();
+            misc.set_zy_part_answer(ZyPartAnswer { id, index, ..Default::default() });
+            let mut msg = Message::new();
+            msg.set_misc(misc);
+            a.incoming(msg, now);
+            assert!(!a.has_part());
+        }
+        drop((second, third));
+    }
+
+    #[test]
+    fn near_by_one_part_at_a_time() {
+        let now = Instant::now();
+        let said = |ms: u32, from_client: bool| {
+            let mut msg = Message::new();
+            msg.set_test_delay(TestDelay { last_delay: ms, from_client, ..Default::default() });
+            msg
+        };
+        // the controlling side hears the round trip from the other side
+        let mut a = lane(CAN, "Windows", true, now);
+        assert!(matches!(a.incoming(said(17, false), now), Incoming::Pass(_)));
+        a.outgoing(text(20 * PART, 1), now);
+        let first = a.part().unwrap();
+        assert!(!a.has_part() && a.part().is_none());
+        let mut b = lane(CAN, "Windows", false, now);
+        let Incoming::Answer(answer) = b.incoming(first, now) else { panic!() };
+        a.incoming(answer, now);
+        assert!(a.part().is_some() && !a.has_part());
+        // far away again: two
+        a.incoming(said(210, false), now);
+        assert!(a.part().is_some() && !a.has_part());
+        // nothing measured yet (0), and what the controlling side itself sent and got back, say nothing
+        a.incoming(said(0, false), now);
+        a.incoming(said(5, true), now);
+        assert_eq!(a.round_trip, Some(210));
+        // the controlled side is told by its connection
+        let mut host = lane(CAN, "Windows", false, now);
+        host.incoming(said(17, false), now);
+        assert_eq!(host.round_trip, None);
+        host.round_trip(0);
+        assert_eq!(host.round_trip, None);
+        host.round_trip(16);
+        host.outgoing_shared(Arc::new(text(20 * PART, 2)), now);
+        assert!(host.part().is_some() && !host.has_part());
+        // and it all arrives, one at a time
+        let (mut a, mut b) = (lane(CAN, "Windows", false, now), lane(CAN, "Windows", true, now));
+        a.round_trip(20);
+        let msg = text(9 * PART + 5, 3);
+        a.outgoing_shared(Arc::new(msg.clone()), now);
+        let (whole, most) = carry(&mut a, &mut b, now);
+        assert_eq!((whole, most), (vec![msg], 1));
+    }
+
+    #[test]
+    fn a_newer_clipboard_takes_the_place_of_one_on_its_way() {
+        let now = Instant::now();
+        let (mut a, mut b) = (lane(CAN, "Windows", false, now), lane(CAN, "Windows", true, now));
+        a.outgoing(text(10 * PART, 1), now);
+        for _ in 0..2 {
+            let part = a.part().unwrap();
+            if let Incoming::Answer(answer) = b.incoming(part, now) {
+                a.incoming(answer, now);
+            }
+        }
+        assert!(b.inn.is_some());
+        // a long one
+        let newer = text(5 * PART, 2);
+        a.outgoing(newer.clone(), now);
+        let (whole, _) = carry(&mut a, &mut b, now);
+        assert_eq!(whole, vec![newer]);
+        // a short one: it goes as always, the parts stop, and the other side forgets its half
+        a.outgoing(text(10 * PART, 3), now);
+        let part = a.part().unwrap();
+        b.incoming(part, now);
+        let short = text(100, 4);
+        assert_eq!(a.outgoing(short.clone(), now), Some(short.clone()));
+        assert!(!a.has_part());
+        assert!(matches!(b.incoming(short, now), Incoming::Pass(_)));
+        assert!(b.inn.is_none());
+    }
+
+    #[test]
+    fn parts_that_do_not_follow_on_are_not_answered() {
+        let now = Instant::now();
+        let mut a = lane(CAN, "Windows", false, now);
+        a.outgoing(text(6 * PART, 1), now);
+        let first = a.part().unwrap();
+        let second = a.part().unwrap();
+        // the second before the first
+        let mut b = lane(CAN, "Windows", true, now);
+        assert!(matches!(b.incoming(second.clone(), now), Incoming::Nothing));
+        assert!(matches!(b.incoming(first.clone(), now), Incoming::Answer(_)));
+        // the first again: it begins again
+        assert!(matches!(b.incoming(first, now), Incoming::Answer(_)));
+        assert!(matches!(b.incoming(second.clone(), now), Incoming::Answer(_)));
+        // the same one twice
+        assert!(matches!(b.incoming(second, now), Incoming::Nothing));
+        assert!(b.inn.is_none());
+        // parts that are empty, too long, or say nonsense about how many there are
+        for (index, count, len) in [(0, 0, 10), (0, 3, 0), (0, 3, PART_MOST + 1), (0, u32::MAX, 10)] {
+            let mut misc = Misc::new();
+            misc.set_zy_part(ZyPart { id: 9, index, count, data: vec![1; len].into(), ..Default::default() });
+            let mut msg = Message::new();
+            msg.set_misc(misc);
+            assert!(matches!(b.incoming(msg, now), Incoming::Nothing), "{index} {count} {len}");
+            assert!(b.inn.is_none());
+        }
+    }
+
+    #[test]
+    fn only_a_clipboard_is_taken_in_parts() {
+        let now = Instant::now();
+        let mut b = lane(CAN, "Windows", false, now);
+        let bytes = mouse().write_to_bytes().unwrap();
+        let mut misc = Misc::new();
+        misc.set_zy_part(ZyPart { id: 1, index: 0, count: 1, data: bytes.into(), ..Default::default() });
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        assert!(matches!(b.incoming(msg, now), Incoming::Answer(_)));
+        // and what is no message at all
+        let mut misc = Misc::new();
+        misc.set_zy_part(ZyPart { id: 2, index: 0, count: 1, data: vec![255; 40].into(), ..Default::default() });
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        assert!(matches!(b.incoming(msg, now), Incoming::Answer(_)));
+    }
+
+    #[test]
+    fn a_window_that_is_not_in_use_waits() {
+        let start = Instant::now();
+        let mut a = lane(CAN, "Windows", true, start);
+        let mut b = lane(CAN, "Windows", false, start);
+        // in use: at once
+        let msg = text(4 * PART, 1);
+        assert!(a.outgoing(msg.clone(), start + UNUSED).is_none());
+        assert!(a.has_part());
+        assert_eq!(carry(&mut a, &mut b, start).0, vec![msg]);
+        // nobody has touched it for a while: it waits
+        let later = start + UNUSED + Duration::from_secs(1);
+        let msg = text(4 * PART, 2);
+        assert!(a.outgoing(msg.clone(), later).is_none());
+        assert!(!a.has_part() && a.keeps());
+        // what is short does not wait, and the long one before it is out of date
+        let short = text(50, 3);
+        assert_eq!(a.outgoing(short.clone(), later), Some(short));
+        assert!(a.kept.is_none());
+        // the mouse: the one that waited goes, after the mouse
+        let msg = text(4 * PART, 4);
+        a.outgoing(msg.clone(), later);
+        assert!(!a.has_part());
+        assert_eq!(a.outgoing(mouse(), later + Duration::from_secs(5)), Some(mouse()));
+        assert!(a.has_part() && a.kept.is_none());
+        assert_eq!(carry(&mut a, &mut b, later).0, vec![msg]);
+        // the clipboard was switched off for this window meanwhile: what waited does not go
+        let much_later = later + UNUSED + Duration::from_secs(10);
+        a.outgoing(text(4 * PART, 6), much_later);
+        assert!(a.keeps());
+        a.forget();
+        assert_eq!(a.outgoing(mouse(), much_later), Some(mouse()));
+        assert!(!a.keeps() && !a.has_part());
+        // the controlled side never waits
+        let mut host = lane(CAN, "Windows", false, start);
+        assert!(host.outgoing_shared(Arc::new(text(4 * PART, 5)), later).is_none());
+        assert!(host.has_part());
+        // and what is no clipboard is handed back as it came
+        let other = Arc::new(mouse());
+        assert!(Arc::ptr_eq(&host.outgoing_shared(other.clone(), later).unwrap(), &other));
+    }
+
+    #[test]
+    fn the_rows_come_back_as_they_were() {
+        for (width, height) in [(1, 1), (1, 5), (7, 1), (3, 2), (64, 33), (1812, 40)] {
+            let raw = noise(width * height * 4, (width * 31 + height) as u32);
+            let mut data = raw.clone();
+            rows_up(&mut data, width);
+            if height > 1 {
+                assert_ne!(data, raw, "{width} x {height}");
+            }
+            assert_eq!(data[..width * 4], raw[..width * 4]);
+            rows_back(&mut data, width);
+            assert_eq!(data, raw, "{width} x {height}");
+        }
+        // what is no whole number of rows is left alone
+        let raw = noise(50, 1);
+        let mut data = raw.clone();
+        rows_up(&mut data, 4);
+        rows_back(&mut data, 0);
+        assert_eq!(data, raw);
+    }
+
+    #[test]
+    fn one_picture_and_smaller() {
+        let (width, height) = (640, 360);
+        let raw = photo(width, height);
+        let before = multi(vec![text(10, 1).clipboard().clone(), rgba(&raw, width), png(50_000)]);
+        let size = |msg: &Message| msg.compute_size() as usize;
+
+        // a program that knows the rows
+        let mut msg = before.clone();
+        adapt(&mut msg, true, true);
+        assert_eq!(formats(&msg), vec![ClipboardFormat::Text, ClipboardFormat::ImageRgba]);
+        let Some(message::Union::MultiClipboards(m)) = &msg.union else { panic!() };
+        let picture = &m.clipboards[1];
+        assert!(picture.zy_rows && picture.compress);
+        assert!(size(&msg) * 3 < size(&before) * 2, "{} of {}", size(&msg), size(&before));
+        // what the other side does with it
+        let mut back = decompress(&picture.content);
+        rows_back(&mut back, width);
+        assert_eq!(back, raw);
+
+        // passed on to a program that does not know them: as it was, without the PNG
+        let mut old = msg.clone();
+        adapt(&mut old, false, true);
+        let Some(message::Union::MultiClipboards(m)) = &old.union else { panic!() };
+        assert!(!m.clipboards[1].zy_rows);
+        assert_eq!(decompress(&m.clipboards[1].content), raw);
+
+        // an older program on Windows: the picture it always got, without the PNG
+        let mut msg = before.clone();
+        adapt(&mut msg, false, true);
+        assert_eq!(formats(&msg), vec![ClipboardFormat::Text, ClipboardFormat::ImageRgba]);
+        let Some(message::Union::MultiClipboards(m)) = &msg.union else { panic!() };
+        assert_eq!(m.clipboards[1], rgba(&raw, width));
+
+        // a computer that makes no PNG of its own keeps both
+        let mut msg = before.clone();
+        adapt(&mut msg, false, false);
+        assert_eq!(msg, before);
+
+        // a PNG alone stays
+        let alone = multi(vec![png(50_000)]);
+        let mut msg = alone.clone();
+        adapt(&mut msg, true, true);
+        assert_eq!(msg, alone);
+
+        // text packs no better with its rows as differences: it stays as it was
+        let lines: Vec<u8> = (0..width * height * 4).map(|i| if (i / (width * 4)) % 9 == 0 { 0 } else { 255 }).collect();
+        let mut msg = multi(vec![rgba(&lines, width)]);
+        let plain = msg.clone();
+        adapt(&mut msg, true, true);
+        assert!(size(&msg) <= size(&plain));
+
+        // a picture that cannot be read is left out when it would have to be turned back
+        let mut broken = rgba(&raw, width);
+        broken.zy_rows = true;
+        broken.height += 1;
+        let mut msg = multi(vec![text(10, 1).clipboard().clone(), broken]);
+        adapt(&mut msg, false, true);
+        assert_eq!(formats(&msg), vec![ClipboardFormat::Text]);
+    }
+
+    #[test]
+    fn a_screenshot_goes_over_whole() {
+        let now = Instant::now();
+        let (width, height) = (1280, 720);
+        let raw = photo(width, height);
+        let msg = multi(vec![rgba(&raw, width), png(300_000)]);
+        let (mut a, mut b) = (lane(CAN, "Windows", true, now), lane(CAN, "Windows", false, now));
+        assert!(a.outgoing(msg, now).is_none());
+        let (whole, most) = carry(&mut a, &mut b, now);
+        assert!(most <= AHEAD);
+        assert_eq!(formats(&whole[0]), vec![ClipboardFormat::ImageRgba]);
+        let Some(message::Union::MultiClipboards(m)) = &whole[0].union else { panic!() };
+        let mut back = decompress(&m.clipboards[0].content);
+        assert!(m.clipboards[0].zy_rows);
+        rows_back(&mut back, width);
+        assert_eq!(back, raw);
     }
 }
 ''',
