@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 改动脚本（版本 18）。
+"""ZyDesk 改动脚本（版本 20）。
 
 编译时由 my-windows-build.yml 调用，直接修改官方源码：
   1. 主色从蓝色改成青绿色
@@ -192,6 +192,42 @@
      - 请求或回答在路上丢了，1 秒后就再问一次，以前是 3 秒
      - “显示连接质量”里的文字跟随界面语言，多了一行“连接方式”：直连或中继
      - 日志里 direct way over UDP 和 router: 开头的几行，说的是直连是怎么接通的
+ 36. （版本 19）公司的路由器后面也能直连：
+     - 有一类公司路由器，端口是一个接一个往下发的（实测的一台从低的一头往上、高的一头往下轮流
+       发），公司里所有人的连接都在用，每秒被占走一两百个。服务器看到的那个端口，等另一台电脑来
+       找的时候早就过去了。版本 18 只从一个接口试了紧挨着的 64 个端口，碰上的机会很小
+     - 现在，在这种路由器后面的一方同时开出多个接口：先开 7 个，以后每 25 毫秒加 1 个，最多
+       40 个，每个都会拿到路由器当时发到的那个端口。路由器不换端口的另一方，向服务器看到的
+       端口两边逐个试过去，先近后远，最远到 384 个；它自己的路由器随后会放行从这些端口回来的
+       数据。两边哪个先到都能接通，接通后用接通的那个接口，其余的关掉（src/zy_punch.rs）
+     - 被控端回答服务器之前，以前总要先和服务器另连一次来确认地址，跨国要多花 0.2 秒，这个包丢了
+       要多花 1 秒，这段时间里对方的路由器又往前走了。服务器只有一个地址时不再确认
+     - 请求在路上丢了、要再问一次时，报上路由器眼下发到的端口，而不是一两秒以前的
+     - 对同一个地址连着 3 次没找到直连的路，以后只试最近的 64 个端口：对随机发端口的路由器，
+       试得再多也没有用。找到一次就恢复
+     - 两边都要是新版本；有一边是旧版本时和版本 18 一样。两边的路由器都换端口的，仍走中转
+     - 日志里多了几行：router: new sockets got the ports 是路由器眼下发到哪两个端口、一秒钟后又
+       到了哪里；direct way over UDP found 后面是第几个接口接通的、离服务器看到的端口有多远；
+       没接通时是 direct way over UDP not found，或者 stopped（中转先准备好了）
+ 37. （版本 20）主控端不再把 AV1 “整场关掉”，线路窄时被控端也不再改用显卡编码：
+     - 实测的经过（1.0.20，被控电脑在欧洲，经服务器中转）：主控端一瞬间有 120 张 AV1 画面解不
+       出来，程序随即认定“这台电脑解不了 AV1”，通知对方改用显卡的 H264。这个认定跟着窗口走，
+       在同一个窗口里重新连接也还是 H264，直到关掉窗口。显卡的 H264 压不小：滚动网页时每张
+       5 到 11 kB（已经压到最低画质），AV1 每张 1 到 3 kB；每秒四五十张，超过了 3 Mbps 的
+       服务器出口，于是一直排队、丢包，又卡又糊
+     - 原因在等待解码的那一排画面上。画面是一张接一张的，除了“完整画面”，每一张都要靠前一张
+       才能解。这一排最多放 120 张；来得比解得快（帧率设到 120、解码跟不上，或者线路停了一下
+       又一起涌到）就会放满。以前放满时丢掉最早的一张，后面的就全解不了；连错 3 张就放弃这种格式
+     - 现在放满时不动已经排着的，放不下的那一张和它后面的都不要，同时向对方要一张完整画面
+       （最多每秒要一次），完整画面到了再接着排（src/zy_smooth.rs 的 Waiting）
+     - 解码器是新建的、或者刚有一张没解出来时，只给它完整画面，中间的不给；只有完整画面解不
+       出来，才算这种格式不能用（src/zy_smooth.rs 的 Chain）。在同一个窗口里重新连接时，放弃过
+       的 AV1、VP9 会再试一次（显卡解码的 H264、H265 不再试：不行的显卡再试也不行）
+     - 被控端：线路窄的时候（线路每秒传不到 800 kB，或者是远线路、还不知道能传多少），AV1
+       再慢也不换成显卡编码，处理器一秒能压几张就发几张；正轮到显卡时发现线路窄，马上换回
+       AV1。以前帧率设到 120 时，AV1 每张要在 10 毫秒内压完，压不完就换显卡，跨国中转时正好
+       撞上上面的问题。线路宽的（局域网、直连的宽带）和以前一样
+     - 日志里多了 decoder: 开头的几行：放不下了、要了完整画面、过了多久又接上、中间少了几张
 
 每一处都是“找到原文 -> 换成新文”。原文找不到、或者次数不对时，脚本会报错停下，
 不会编出改了一半的东西。它只改这次编译用的临时副本，不改仓库里的源码。
@@ -213,7 +249,7 @@ import os
 import re
 import sys
 
-UI_VERSION = "18"
+UI_VERSION = "20"
 
 ROOT = os.environ.get("ZY_ROOT", ".")
 
@@ -5781,7 +5817,7 @@ patch(BUILD_PY, "编译前，先改好显卡编码器的库", r"""    if not ski
 """)
 
 
-# ---------------------------------------------------------------- 9k. 直连更顺，延迟不突然变高，跨国更顺，滑动不糊，更多网络能直连（版本 14 到 18）
+# ---------------------------------------------------------------- 9k. 直连更顺，延迟不突然变高，跨国更顺，滑动不糊，更多网络能直连，解码不再整场降级（版本 14 到 20）
 #
 # 传输的部分在 src/zy_link.rs 和 src/zy_relay.rs 里；线路能传多少、一张画面可以多大、什么时候
 # 显示，在 src/zy_smooth.rs 的 Flow、Line 和 Play 里；AV1 的每张画面多清楚，在 src/zy_sharp.rs
@@ -6931,11 +6967,13 @@ patch(RS_CLIENT, "主控端：UDP 直连改由 zy_punch 来接通", r"""        
                 ours: my_nat_type == NatType::SYMMETRIC as i32,
                 theirs: peer_nat_type == NatType::SYMMETRIC,
             };
+            let server = rendezvous_server.to_owned();
             direct_futures.push(
                 async move {
-                    crate::zy_punch::call(&udp_socket_nat, peer, moves).await?;
-                    let (kcp, conn) =
-                        KcpStream::connect(udp_socket_nat, crate::zy_punch::TIME).await?;
+                    // The socket that got through is not always the one that was given.
+                    let socket =
+                        crate::zy_punch::call(udp_socket_nat, peer, moves, &server).await?;
+                    let (kcp, conn) = KcpStream::connect(socket, crate::zy_punch::TIME).await?;
                     Ok((conn, Some(kcp), "UDP", true))
                 }
                 .boxed(),
@@ -7066,12 +7104,228 @@ patch(RS_MEDIATOR, "被控端：等 UDP 直连（三）", r"""    peer_addr: Soc
     let tm = Instant::now();
     let socket_cloned = socket.clone();
     let func = async {
-        let init_packet = if let Some(moves) = moves {
-            crate::zy_punch::listen(&socket, peer_addr, moves).await?
+        // ZyDesk: the socket that the other computer came in on is not always the one given.
+        let (socket, init_packet) = if let Some(moves) = moves {
+            crate::zy_punch::listen(socket, peer_addr, moves).await?
         } else {
             socket.connect(peer_addr).await?;
-            crate::punch_udp(socket.clone(), true).await?
+            let init_packet = crate::punch_udp(socket.clone(), true).await?;
+            (socket, init_packet)
         };
+""")
+
+patch(RS_CLIENT, "主控端：再问一次时，报上路由器眼下用到的端口", r"""            socket.send(&msg_out).await?;
+            // below timeout should not bigger than hbbs's connection timeout.
+""", r"""            // ZyDesk: a router that gives every destination a port of its own has moved on by the
+            // time the request is sent again, and the other computer looks for this one around
+            // the port it is told (zy_punch.rs).
+            if i > 1 && udp_nat_port > 0 && my_nat_type == NatType::SYMMETRIC as i32 {
+                if let Some(port) = crate::zy_punch::port_lately(&rendezvous_server).await {
+                    msg_out.mut_punch_hole_request().udp_port = port as _;
+                }
+            }
+            socket.send(&msg_out).await?;
+            // below timeout should not bigger than hbbs's connection timeout.
+""")
+
+patch(RS_MEDIATOR, "被控端：服务器只有一个地址时，不再先连一次来确认", r"""        let (socket, addr) = new_direct_udp_for(&self.host).await?;
+        let socket = crate::zy_relay::roomy(socket).await;
+""", r"""        // ZyDesk: without the test connection where there is nothing to choose (zy_punch.rs).
+        let (socket, addr) = crate::zy_punch::socket_for(&self.host).await?;
+        let socket = crate::zy_relay::roomy(socket).await;
+""")
+
+patch(RS_MEDIATOR, "被控端：用不到的引用去掉", r"""    socket_client::{self, connect_tcp, is_ipv4, new_direct_udp_for, new_udp_for},
+""", r"""    socket_client::{self, connect_tcp, is_ipv4, new_udp_for},
+""")
+
+patch(RS_MEDIATOR, "自带的测试：跟上多出来的参数", r"""        mediator
+            .punch_udp_hole(
+                host,
+                crate::server::new_for_test(),
+""", r"""        mediator
+            .punch_udp_hole(
+                host,
+                crate::zy_punch::Moves::default(),
+                crate::server::new_for_test(),
+""")
+
+patch(RS_LOOP, "主控端：等待解码的画面满了时，不再丢掉最早的一张（一）", r"""#[derive(Debug, Default)]
+struct FpsControl {
+    refresh_times: usize,
+    last_refresh_instant: Option<Instant>,
+    idle_counter: usize,
+    inactive_counter: usize,
+}
+""", r"""#[derive(Debug, Default)]
+struct FpsControl {
+    refresh_times: usize,
+    last_refresh_instant: Option<Instant>,
+    idle_counter: usize,
+    inactive_counter: usize,
+    // ZyDesk: what happens to the pictures when too many are waiting.
+    waiting: crate::zy_smooth::Waiting,
+}
+""")
+
+patch(RS_LOOP, "主控端：等待解码的画面满了时，不再丢掉最早的一张（二）", r"""                    if Self::contains_key_frame(&vf) {
+                        thread
+                            .video_sender
+                            .send(MediaData::VideoFrame(Box::new(vf)))
+                            .ok();
+                    } else {
+                        let video_queue = thread.video_queue.read().unwrap();
+                        if video_queue.force_push(vf).is_some() {
+                            drop(video_queue);
+                            self.handler.refresh_video(display as _);
+                        } else {
+                            thread.video_sender.send(MediaData::VideoQueue).ok();
+                        }
+                    }
+""", r"""                    // ZyDesk: when more pictures wait than there is room for, the oldest one used
+                    // to be thrown away, and the decoder could not make anything of the others
+                    // (see `Waiting` in zy_smooth.rs).
+                    let full = thread.video_queue.read().unwrap().is_full();
+                    let take = thread.fps_control.waiting.take(
+                        Self::contains_key_frame(&vf),
+                        full,
+                        std::time::Instant::now(),
+                    );
+                    match take {
+                        crate::zy_smooth::Take::Complete => {
+                            thread
+                                .video_sender
+                                .send(MediaData::VideoFrame(Box::new(vf)))
+                                .ok();
+                        }
+                        crate::zy_smooth::Take::Wait => {
+                            let _ = thread.video_queue.read().unwrap().force_push(vf);
+                            thread.video_sender.send(MediaData::VideoQueue).ok();
+                        }
+                        crate::zy_smooth::Take::LeftOut { ask } => {
+                            if ask {
+                                self.handler.refresh_video(display as _);
+                            }
+                        }
+                    }
+""")
+
+patch(RS_CLIENT, "主控端：解码器只在拿到完整画面后才接着解（一）", r"""        let mut play = crate::zy_smooth::Play::default();
+        let mut video_handler = None;
+""", r"""        let mut play = crate::zy_smooth::Play::default();
+        let mut chain = crate::zy_smooth::Chain::default();
+        let mut video_handler = None;
+""")
+
+patch(RS_CLIENT, "主控端：解码器只在拿到完整画面后才接着解（二）", r"""                        let display = vf.display as usize;
+                        let start = std::time::Instant::now();
+                        let format = CodecFormat::from(&vf);
+                        if video_handler.is_none() {
+""", r"""                        let display = vf.display as usize;
+                        let start = std::time::Instant::now();
+                        let format = CodecFormat::from(&vf);
+                        // ZyDesk: a decoder that is new, or that could not decode the last
+                        // picture, is only given a complete one (see `Chain` in zy_smooth.rs).
+                        let fresh = video_handler
+                            .as_ref()
+                            .map_or(true, |h: &VideoHandler| h.decoder.format() != format);
+                        if let crate::zy_smooth::Next::LeaveOut { ask } =
+                            chain.next(crate::zy_smooth::complete(&vf), fresh, start)
+                        {
+                            if ask {
+                                session.refresh_video(display as _);
+                            }
+                            continue;
+                        }
+                        if video_handler.is_none() {
+""")
+
+patch(RS_CLIENT, "主控端：解码器只在拿到完整画面后才接着解（三）", r"""                                    log::error!("handle video frame error, {}", e);
+                                    session.refresh_video(display as _);
+                                }
+                                _ => {}
+""", r"""                                    log::error!("handle video frame error, {}", e);
+                                    // ZyDesk: the ones after it are of no use to the decoder
+                                    // either, and a complete one is asked for once, not for
+                                    // each of them.
+                                    if chain.failed(std::time::Instant::now()) {
+                                        session.refresh_video(display as _);
+                                    }
+                                    if chain.hopeless() {
+                                        handler.fail_counter = MAX_DECODE_FAIL_COUNTER;
+                                    }
+                                }
+                                _ => {}
+""")
+
+patch(RS_CLIENT, "主控端：解码器只在拿到完整画面后才接着解（四）", r"""                    MediaData::Reset => {
+                        if let Some(handler) = video_handler.as_mut() {
+                            handler.reset(None);
+                        }
+                    }
+""", r"""                    MediaData::Reset => {
+                        if let Some(handler) = video_handler.as_mut() {
+                            handler.reset(None);
+                            chain.renewed(std::time::Instant::now());
+                        }
+                    }
+""")
+
+patch(RS_CLIENT, "主控端：只有完整画面解不出来，才算这种格式不能用（一）", r"""        let format = CodecFormat::from(&vf);
+        if format != self.decoder.format() {
+            self.reset(Some(format));
+        }
+        match &vf.union {
+""", r"""        let format = CodecFormat::from(&vf);
+        // ZyDesk: see below.
+        let complete = crate::zy_smooth::complete(&vf);
+        if format != self.decoder.format() {
+            self.reset(Some(format));
+        }
+        match &vf.union {
+""")
+
+patch(RS_CLIENT, "主控端：只有完整画面解不出来，才算这种格式不能用（二）", r"""                if res.as_ref().is_ok_and(|x| *x) {
+                    self.fail_counter = 0;
+                } else {
+                    if self.fail_counter < usize::MAX {
+""", r"""                if res.as_ref().is_ok_and(|x| *x) {
+                    self.fail_counter = 0;
+                } else if !complete {
+                    // ZyDesk: this says nothing about the decoder. The picture lacks the one
+                    // before it, and the next thing the decoder gets is a complete one (see
+                    // `Chain` in zy_smooth.rs). Counted like the others, a single picture that
+                    // was missing made the program give up AV1 for good.
+                } else {
+                    if self.fail_counter < usize::MAX {
+""")
+
+patch(RS_SESSION, "主控端：同一个窗口里重新连接时，放弃过的格式再试一次", r"""        self.lc.write().unwrap().peer_info = None;
+        self.reconnect_count.fetch_add(1, Ordering::SeqCst);
+""", r"""        self.lc.write().unwrap().peer_info = None;
+        // ZyDesk: formats that the decoder gave up get another chance with a new connection. Not
+        // those of the graphics chip: where its decoder fails, it fails again.
+        self.lc.write().unwrap().mark_unsupported.retain(|format| {
+            matches!(
+                format,
+                scrap::CodecFormat::H264 | scrap::CodecFormat::H265
+            )
+        });
+        self.reconnect_count.fetch_add(1, Ordering::SeqCst);
+""")
+
+patch(RS_VIDEO, "被控端：线路窄的时候不把 AV1 换成显卡编码（一）", r"""                                && crate::zy_smooth::too_slow(wanted, work, line.narrow())
+""", r"""                                && crate::zy_smooth::too_slow(wanted, work, line.tight())
+""")
+
+patch(RS_VIDEO, "被控端：线路窄的时候不把 AV1 换成显卡编码（二）", r"""                        if sharp.filming(Duration::from_secs(3), encoded)
+                            && !line.narrow()
+""", r"""                        if sharp.filming(Duration::from_secs(3), encoded)
+                            && !line.tight()
+""")
+
+patch(RS_VIDEO, "被控端：线路窄的时候不把 AV1 换成显卡编码（三）", r"""                    && crate::zy_smooth::rested(rested)
+""", r"""                    && crate::zy_smooth::rested(rested, line.tight())
 """)
 
 
@@ -9762,11 +10016,22 @@ impl Drop for LinkStream {
 //! Each side knows the address and port the server has seen for the other one, and sends to it until
 //! something comes back. That is all it takes where both routers keep the outside port of a socket.
 //! Many routers of companies do not: every destination gets a port of its own, so what the server
-//! has seen is not what the other computer is going to see. Then
+//! has seen is not what the other computer is going to see. Such a router hands its ports out in a
+//! row, though. One that was measured takes them in turn from a low end going up and from a high
+//! end going down, and the connections of everybody else behind it use up a hundred or more of
+//! each every second. So
+//!  - the side behind such a router opens a few dozen sockets, some at once and then one every
+//!    25 ms. Each of them gets the port the router has arrived at by then, on one end or the other,
+//!  - the side whose router keeps its port sends to the ports around the one the server has seen,
+//!    on both sides of it and the nearest first, further and further away as time passes: what
+//!    the server has seen is the older the further away the other computer is. Its own router then
+//!    lets in whatever comes back from one of these ports, and the socket of the other side that
+//!    got such a port is through. Which of the two packets is first does not matter; as soon as
+//!    one of them has come in, no more ports are tried. After three
+//!    searches in a row that found no way to an address, only a few ports are tried there: to a
+//!    router that picks its ports at random this would be knocking on doors for nothing,
 //!  - whatever comes from the other computer's address counts, whichever port it comes from, and is
 //!    answered to that port,
-//!  - the ports next to the one the server has seen are tried too, because many of these routers
-//!    simply take the next free one,
 //!  - and the router on the side that keeps its port is asked to let the connection in
 //!    (zy_router.rs).
 //! Whoever gets through this way still has to prove who he is, just as over the relay.
@@ -9775,19 +10040,27 @@ use crate::zy_router;
 use hbb_common::{
     bail,
     bytes::BytesMut,
-    log, rand,
+    futures::future::select_all,
+    log,
+    protobuf::Message as _,
+    rand,
+    rendezvous_proto::{rendezvous_message, RendezvousMessage, TestNatRequest},
+    config::Config,
+    socket_client::{new_direct_udp_for, new_direct_udp_for_unverified},
     tokio::{
         self,
         net::UdpSocket,
-        time::{sleep, sleep_until, Duration, Instant},
+        time::{sleep, sleep_until, timeout, Duration, Instant},
     },
     ResultType,
 };
 use std::{
-    net::SocketAddr,
+    collections::HashMap,
+    io::ErrorKind,
+    net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicU32, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 
@@ -9799,19 +10072,60 @@ const ANSWER: [u8; 4] = *b"RDP!";
 pub const TIME: Duration = Duration::from_secs(3);
 const FIRST_PAUSE: Duration = Duration::from_millis(20);
 const LONGEST_PAUSE: Duration = Duration::from_millis(200);
-/// The port the server has seen gets this much time before its neighbors are tried.
-const NEIGHBORS_AFTER: Duration = Duration::from_millis(120);
 /// Where both routers seem to keep their ports, help is only needed if that turns out to be wrong.
 const HELP_AFTER: Duration = Duration::from_millis(600);
-const NEIGHBORS: u16 = 64;
-/// A single packet can get lost, so each of them is tried twice.
-const ROUNDS: u16 = 2;
-const NEIGHBORS_PAUSE: Duration = Duration::from_millis(4);
+/// The port the server has seen gets this much time before the ones around it are tried, where
+/// the other router is not known to move.
+const AROUND_AFTER: Duration = Duration::from_millis(120);
+/// How far from the port the server has seen the ports are tried. A busy router moves on by some
+/// 250 ports a second. Between the server seeing the port and the other side opening its sockets
+/// two round trips of this side to the server pass: next to nothing in one country, half a second
+/// to another continent. (A request that is sent again tells a port that was seen just then.)
+/// The nearest ones are tried twice, because a single packet can get lost.
+const AROUND: u16 = 128;
+const AROUND_FAR: u16 = 384;
+/// The same where it is only not certain that the other router keeps its port.
+const AROUND_UNSURE: u16 = 64;
+/// And where the last searches found no way to that address: once, and no further than this.
+const AROUND_IN_VAIN: u16 = 32;
+const IN_VAIN: u8 = 3;
+/// Ports tried in a second. The count goes by the clock, because Windows does not wake a program
+/// up every millisecond.
+const PORTS_A_SECOND: f64 = 1000.0;
+const AROUND_PAUSE: Duration = Duration::from_millis(2);
+/// The sockets of the side whose router moves: so many at once, then one more at a time.
+const SOCKETS_AT_ONCE: usize = 6;
+const SOCKET_EVERY: Duration = Duration::from_millis(25);
+const MOST_SOCKETS: usize = 40;
 /// A router keeps a connection that stands even after the port is closed again.
 const CLOSE_AFTER: Duration = Duration::from_secs(15);
+/// The other side of one connection is answered on this many ports at most.
+const MOST_PORTS: usize = 8;
 
 /// How many times a direct way was looked for from this program.
 static CALLS: AtomicU32 = AtomicU32::new(0);
+
+/// How many searches in a row, with ports around the seen one tried, found no way to an address.
+static IN_VAIN_AT: Mutex<Option<HashMap<IpAddr, u8>>> = Mutex::new(None);
+
+fn in_vain(ip: IpAddr) -> u8 {
+    let known = IN_VAIN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    known.as_ref().and_then(|k| k.get(&ip).copied()).unwrap_or(0)
+}
+
+fn note_outcome(ip: IpAddr, found: bool) {
+    let mut known = IN_VAIN_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let known = known.get_or_insert_with(HashMap::new);
+    if found {
+        known.remove(&ip);
+    } else {
+        if known.len() >= 256 {
+            known.clear();
+        }
+        let n = known.entry(ip).or_insert(0);
+        *n = n.saturating_add(1);
+    }
+}
 
 pub fn calls() -> u32 {
     CALLS.load(Ordering::Relaxed)
@@ -9834,15 +10148,29 @@ pub fn patience(failures: i32) -> u64 {
     }
 }
 
-/// The controlling side: returns once the other computer has answered. The socket is connected to it.
-pub async fn call(socket: &Arc<UdpSocket>, peer: SocketAddr, moves: Moves) -> ResultType<()> {
+/// The controlling side: returns once the other computer has answered, with the socket it
+/// answered on. That socket is connected to it. `server` is the one that brings the two
+/// computers together; it is only asked which ports the router is handing out, for the log.
+pub async fn call(
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+    moves: Moves,
+    server: &str,
+) -> ResultType<Arc<UdpSocket>> {
     CALLS.fetch_add(1, Ordering::Relaxed);
-    meet(socket, peer, moves, false).await.map(|_| ())
+    if moves.ours && !server.is_empty() {
+        tokio::spawn(watch_ports(server.to_owned()));
+    }
+    meet(socket, peer, moves, false).await.map(|m| m.0)
 }
 
-/// The controlled side: returns the first packet of the connection. The socket is connected to
-/// where it came from.
-pub async fn listen(socket: &Arc<UdpSocket>, peer: SocketAddr, moves: Moves) -> ResultType<Option<BytesMut>> {
+/// The controlled side: returns the socket the other computer came in on, connected to it, and
+/// the first packet of the connection.
+pub async fn listen(
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+    moves: Moves,
+) -> ResultType<(Arc<UdpSocket>, Option<BytesMut>)> {
     meet(socket, peer, moves, true).await
 }
 
@@ -9860,30 +10188,125 @@ fn number(p: &[u8], kind: &[u8; 4]) -> Option<u64> {
     p[4..].try_into().ok().map(u64::from_le_bytes)
 }
 
-async fn meet(socket: &Arc<UdpSocket>, peer: SocketAddr, moves: Moves, listen: bool) -> ResultType<Option<BytesMut>> {
+/// How many ports are tried in all: those up to `far` away on either side, and those up to `near`
+/// away a second time.
+fn ports_around(near: u16, far: u16) -> u32 {
+    2 * (far as u32 + near as u32)
+}
+
+/// The `n`-th port to try around `seen`: one above, one below, two above, two below and so on up
+/// to `far` away, and then the same again from the start. None where there is no such port.
+fn port_around(seen: u16, far: u16, n: u32) -> Option<u16> {
+    let n = if n < 2 * far as u32 { n } else { n - 2 * far as u32 };
+    let away = (n / 2 + 1) as i32;
+    let port = seen as i32 + if n % 2 == 0 { away } else { -away };
+    (1024..=65535).contains(&port).then_some(port as u16)
+}
+
+/// Waits until one of the sockets has something to read, and says which.
+async fn any(sockets: &[Arc<UdpSocket>]) -> usize {
+    select_all(sockets.iter().map(|s| Box::pin(s.readable()))).await.1
+}
+
+/// What is written down when the search ends without a way, also when the relay was taken
+/// meanwhile and nobody waits for the outcome any more.
+struct Search {
+    began: Instant,
+    peer: IpAddr,
+    found: bool,
+    over: bool,
+    asked: u32,
+    sockets: usize,
+    heard: u32,
+    errors: u32,
+    tried: u32,
+    open: bool,
+    moves: Moves,
+}
+
+impl Search {
+    fn outcome(&self) -> String {
+        format!(
+            "{} questions from {} socket(s), {} from the other side, {} errors, {} ports tried around the one the server saw, router {}, {:?}",
+            self.asked,
+            self.sockets,
+            self.heard,
+            self.errors,
+            self.tried,
+            if self.open { "open" } else { "not open" },
+            self.moves
+        )
+    }
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        if self.tried > 0 {
+            note_outcome(self.peer, self.found);
+        }
+        if !self.found && !self.over {
+            log::info!(
+                "direct way over UDP: stopped after {:?}, another way to connect was ready first: {}",
+                self.began.elapsed(),
+                self.outcome()
+            );
+        }
+    }
+}
+
+async fn meet(
+    first: Arc<UdpSocket>,
+    peer: SocketAddr,
+    moves: Moves,
+    listen: bool,
+) -> ResultType<(Arc<UdpSocket>, Option<BytesMut>)> {
     let ours: u64 = rand::random();
     let question = packet(&QUESTION, ours);
     let mut data = [0u8; 1500];
     // The server's answers to the port test may still be waiting.
-    while socket.try_recv_from(&mut data).is_ok() {}
+    while first.try_recv_from(&mut data).is_ok() {}
 
     let began = Instant::now();
     let until = began + TIME;
+    let port = first.local_addr()?.port();
+    let mut sockets = vec![first];
     let mut to = vec![peer];
     let mut pause = FIRST_PAUSE;
     let mut next = began;
-    let (mut asked, mut heard, mut errors) = (0u32, 0u32, 0u32);
+    let mut search = Search {
+        began,
+        peer: peer.ip(),
+        found: false,
+        over: false,
+        asked: 0,
+        sockets: 1,
+        heard: 0,
+        errors: 0,
+        tried: 0,
+        open: false,
+        moves,
+    };
 
+    // More sockets help where our router moves and theirs does not: theirs then lets in what
+    // comes from the ports around the one the server has seen.
+    let mut next_socket = (moves.ours && !moves.theirs).then_some(began);
     // Help is of use on the side whose router keeps the port, because there the other side knows
-    // where to send to.
+    // where to send to. The same side tries the ports around the one the server has seen.
     let help = if moves.ours {
         None
     } else {
         Some(began + if moves.theirs { Duration::ZERO } else { HELP_AFTER })
     };
-    let mut neighbor = 0u16;
-    let mut next_neighbor = help.map(|t| t + NEIGHBORS_AFTER);
-    let port = socket.local_addr()?.port();
+    let (near, far) = if in_vain(peer.ip()) >= IN_VAIN {
+        (0, AROUND_IN_VAIN)
+    } else if moves.theirs {
+        (AROUND, AROUND_FAR)
+    } else {
+        (AROUND_UNSURE, AROUND_UNSURE)
+    };
+    let ports = ports_around(near, far);
+    let around_from = help.map(|t| if moves.theirs { t } else { t + AROUND_AFTER });
+    let mut next_around = around_from;
     let door = async {
         match help {
             Some(t) => {
@@ -9897,70 +10320,116 @@ async fn meet(socket: &Arc<UdpSocket>, peer: SocketAddr, moves: Moves, listen: b
     let mut waiting_for_door = true;
     let mut open = None;
 
-    let first = loop {
+    let (winner, from, first_packet) = 'search: loop {
         tokio::select! {
             _ = sleep_until(until) => {
-                bail!(
-                    "no direct way over UDP: {asked} questions, {heard} from the other side, {errors} errors, router {}, {moves:?}",
-                    if open.is_some() { "open" } else { "not open" }
-                );
+                search.over = true;
+                let outcome = search.outcome();
+                log::info!("direct way over UDP not found: {outcome}");
+                bail!("no direct way over UDP: {outcome}");
             }
             _ = sleep_until(next) => {
-                for a in &to {
-                    socket.send_to(&question, *a).await.ok();
+                for s in &sockets {
+                    for a in &to {
+                        s.send_to(&question, *a).await.ok();
+                    }
                 }
-                asked += 1;
+                search.asked += 1;
                 next = Instant::now() + pause;
                 pause = LONGEST_PAUSE.min(pause.mul_f32(1.5));
             }
-            _ = sleep_until(next_neighbor.unwrap_or(until)), if next_neighbor.is_some() => {
-                if let Some(port) = peer.port().checked_add(neighbor % NEIGHBORS + 1) {
-                    socket.send_to(&question, SocketAddr::new(peer.ip(), port)).await.ok();
+            _ = sleep_until(next_socket.unwrap_or(until)), if next_socket.is_some() => {
+                let now = Instant::now();
+                let due = 1 + SOCKETS_AT_ONCE
+                    + (now.saturating_duration_since(began).as_millis() / SOCKET_EVERY.as_millis()) as usize;
+                next_socket = Some(now + SOCKET_EVERY);
+                while sockets.len() < due.min(MOST_SOCKETS) {
+                    let more = crate::zy_relay::roomy(sockets[0].clone()).await;
+                    if Arc::ptr_eq(&more, &sockets[0]) {
+                        // No further socket to be had.
+                        next_socket = None;
+                        break;
+                    }
+                    for a in &to {
+                        more.send_to(&question, *a).await.ok();
+                    }
+                    sockets.push(more);
                 }
-                neighbor += 1;
-                next_neighbor = (neighbor < NEIGHBORS * ROUNDS).then(|| Instant::now() + NEIGHBORS_PAUSE);
+                search.sockets = sockets.len();
+                if sockets.len() >= MOST_SOCKETS {
+                    next_socket = None;
+                }
+            }
+            _ = sleep_until(next_around.unwrap_or(until)), if next_around.is_some() => {
+                let since = Instant::now().saturating_duration_since(around_from.unwrap_or(began));
+                let due = ((since.as_secs_f64() * PORTS_A_SECOND) as u32 + 1).min(ports);
+                while search.tried < due {
+                    if let Some(port) = port_around(peer.port(), far, search.tried) {
+                        sockets[0].send_to(&question, SocketAddr::new(peer.ip(), port)).await.ok();
+                    }
+                    search.tried += 1;
+                }
+                next_around = (search.tried < ports).then(|| Instant::now() + AROUND_PAUSE);
             }
             opened = &mut door, if waiting_for_door => {
                 waiting_for_door = false;
+                search.open = opened.is_some();
                 open = opened;
             }
-            got = socket.recv_from(&mut data) => match got {
-                Err(_) => {
-                    // "Nobody listens on that port" is to be expected here, and Windows reports it
-                    // for every single packet that was sent to one.
-                    errors += 1;
-                    if errors > 200 {
-                        sleep(Duration::from_millis(10)).await;
+            i = any(&sockets) => loop {
+                match sockets[i].try_recv_from(&mut data) {
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        // "Nobody listens on that port" is to be expected here, and Windows reports
+                        // it for every single packet that was sent to one.
+                        search.errors += 1;
+                        if search.errors > 200 {
+                            sleep(Duration::from_millis(10)).await;
+                        }
+                        break;
+                    }
+                    // Another computer, or the server once more.
+                    Ok((_, from)) if from.ip() != peer.ip() => {}
+                    Ok((n, from)) => {
+                        let p = &data[..n];
+                        if number(p, &ANSWER) == Some(ours) {
+                            if !listen {
+                                break 'search (i, from, None);
+                            }
+                        } else if let Some(theirs) = number(p, &QUESTION) {
+                            search.heard += 1;
+                            // What came in from there goes out to there: no need to try further.
+                            next_around = None;
+                            sockets[i].send_to(&packet(&ANSWER, theirs), from).await.ok();
+                            if !to.contains(&from) && to.len() < MOST_PORTS {
+                                to.push(from);
+                                sockets[i].send_to(&question, from).await.ok();
+                            }
+                        } else if n > 12 && listen {
+                            break 'search (i, from, Some(BytesMut::from(p)));
+                        }
                     }
                 }
-                // Another computer, or the server once more.
-                Ok((_, from)) if from.ip() != peer.ip() => {}
-                Ok((n, from)) => {
-                    let p = &data[..n];
-                    if number(p, &ANSWER) == Some(ours) {
-                        if !listen {
-                            break (from, None);
-                        }
-                    } else if let Some(theirs) = number(p, &QUESTION) {
-                        heard += 1;
-                        socket.send_to(&packet(&ANSWER, theirs), from).await.ok();
-                        if !to.contains(&from) && to.len() < 4 {
-                            to.push(from);
-                            socket.send_to(&question, from).await.ok();
-                        }
-                    } else if n > 12 && listen {
-                        break (from, Some(BytesMut::from(p)));
-                    }
-                }
-            }
+            },
         }
     };
-    let (from, first) = first;
+    search.found = true;
+    let n = sockets.len();
+    let socket = sockets.swap_remove(winner);
+    drop(sockets);
     socket.connect(from).await?;
+    let away = from.port() as i32 - peer.port() as i32;
     log::info!(
-        "direct way over UDP found in {:?}{}{}",
+        "direct way over UDP found in {:?}{}{}{}",
         began.elapsed(),
-        if from == peer { "" } else { ", from another port" },
+        if n > 1 { format!(", on socket {} of {n}", winner + 1) } else { String::new() },
+        if from == peer {
+            String::new()
+        } else if search.tried > 0 {
+            format!(", from another port ({away:+} from the one the server saw, {} tried)", search.tried)
+        } else {
+            format!(", from another port ({away:+} from the one the server saw)")
+        },
         if open.is_some() { ", router open" } else { "" }
     );
     if let Some(open) = open {
@@ -9969,7 +10438,117 @@ async fn meet(socket: &Arc<UdpSocket>, peer: SocketAddr, moves: Moves, listen: b
             drop(open);
         });
     }
-    Ok(first)
+    Ok((socket, first_packet))
+}
+
+/// The controlled side's socket for the direct connection, and the address of the server that
+/// its answer goes to. The server sees the socket's outside port from that answer.
+///
+/// Where the server's name stands for several addresses, a TCP connection shows which of them can
+/// be reached (new_direct_udp_for). With a single address there is nothing to choose between, and
+/// the test would only cost a round trip to the server, or a whole second when its first packet
+/// is lost on the way. All that time the other computer's router moves on from the port that it
+/// has told, and the two computers find each other later or not at all.
+pub async fn socket_for(server: &str) -> ResultType<(Arc<UdpSocket>, SocketAddr)> {
+    let found = timeout(Duration::from_secs(1), tokio::net::lookup_host(server)).await;
+    let mut addrs: Vec<SocketAddr> = match found {
+        Ok(Ok(addrs)) => addrs.collect(),
+        _ => Vec::new(),
+    };
+    addrs.dedup();
+    if let [addr] = addrs[..] {
+        let socket = UdpSocket::bind(Config::get_any_listen_addr(addr.is_ipv4())).await?;
+        return Ok((Arc::new(socket), addr));
+    }
+    new_direct_udp_for(server).await
+}
+
+/// The port the server sees for a socket that is opened now.
+async fn port_now(server: &str) -> Option<u16> {
+    let (socket, addr) = new_direct_udp_for_unverified(server).await.ok()?;
+    let mut msg = RendezvousMessage::new();
+    msg.set_test_nat_request(TestNatRequest::default());
+    let data = msg.write_to_bytes().ok()?;
+    let mut buf = [0u8; 1500];
+    for _ in 0..3 {
+        socket.send_to(&data, addr).await.ok()?;
+        let Ok(Ok((n, from))) = timeout(Duration::from_millis(250), socket.recv_from(&mut buf)).await else {
+            continue;
+        };
+        if from != addr {
+            continue;
+        }
+        if let Ok(msg) = RendezvousMessage::parse_from_bytes(&buf[..n]) {
+            if let Some(rendezvous_message::Union::TestNatResponse(r)) = msg.union {
+                return u16::try_from(r.port).ok();
+            }
+        }
+    }
+    None
+}
+
+/// The same, for a request that is sent once more: by then the router has moved on, and the other
+/// computer looks for this one around the port it is told. None if the server does not answer
+/// in time; the port that was told before is better than waiting.
+pub async fn port_lately(server: &str) -> Option<u16> {
+    let port = timeout(Duration::from_millis(300), port_now(server)).await;
+    port.ok().flatten().filter(|port| *port > 0)
+}
+
+/// Notes in the log which ports this computer's router hands out at the moment, and how quickly
+/// it moves on: what is needed to see why a direct way was not found through it.
+async fn watch_ports(server: String) {
+    let show = |p: Option<u16>| p.map_or("-".to_owned(), |p| p.to_string());
+    // Two at the same moment: what the router hands out one after the other.
+    let (a, b) = tokio::join!(port_now(&server), port_now(&server));
+    sleep(Duration::from_secs(1)).await;
+    let (c, d) = tokio::join!(port_now(&server), port_now(&server));
+    log::info!(
+        "router: new sockets got the ports {} and {}, a second later {} and {}",
+        show(a),
+        show(b),
+        show(c),
+        show(d)
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ports_nearest_first_then_again() {
+        let all: Vec<_> = (0..ports_around(2, 4)).map(|n| port_around(5000, 4, n)).collect();
+        let want = [5001, 4999, 5002, 4998, 5003, 4997, 5004, 4996, 5001, 4999, 5002, 4998];
+        assert_eq!(all, want.iter().map(|p| Some(*p)).collect::<Vec<_>>());
+        // Once only, where the last searches were in vain.
+        assert_eq!(ports_around(0, AROUND_IN_VAIN), 2 * AROUND_IN_VAIN as u32);
+        assert_eq!(port_around(5000, 2, 3), Some(4998));
+        // No ports below 1024 or above 65535.
+        assert_eq!(port_around(1024, 4, 1), None);
+        assert_eq!(port_around(65535, 4, 0), None);
+        assert_eq!(port_around(65535, 4, 1), Some(65534));
+    }
+
+    #[test]
+    fn three_in_vain() {
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        assert_eq!(in_vain(ip), 0);
+        for _ in 0..3 {
+            note_outcome(ip, false);
+        }
+        assert_eq!(in_vain(ip), IN_VAIN);
+        note_outcome(ip, true);
+        assert_eq!(in_vain(ip), 0);
+    }
+
+    #[test]
+    fn packets() {
+        let q = packet(&QUESTION, 77);
+        assert_eq!(number(&q, &QUESTION), Some(77));
+        assert_eq!(number(&q, &ANSWER), None);
+        assert_eq!(number(&q[..11], &QUESTION), None);
+    }
 }
 ''',
     "src/zy_router.rs": r'''//! ZyDesk: asks the router at home to let a connection in (UPnP).
@@ -11513,9 +12092,11 @@ impl Sharp {
 //! The other half is in libs/scrap/src/dxgi/mod.rs: a picture lent by Windows is copied and given
 //! back at once.
 //!
-//! And one for the computer that controls it:
+//! And for the computer that controls it:
 //!
-//! - `Play`: the pictures of a movement are shown at the pace at which they were taken.
+//! - `Play`: the pictures of a movement are shown at the pace at which they were taken;
+//! - `Waiting`, `Chain`: what is done when more pictures wait than there is room for, or when one
+//!   cannot be decoded, so that the stream goes on with the next complete picture.
 
 use crate::zy_sharp::Room;
 use base::message_proto::{video_frame, VideoFrame};
@@ -12191,6 +12772,13 @@ impl Line {
         self.way.carries.map_or(false, |carries| carries < Self::NARROW)
     }
 
+    /// The same, and also while nothing is known of a line that is not a short one: lines that go
+    /// a long way, or through a relay, are narrow far more often than not, and what a graphics
+    /// chip makes too much there cannot be taken back (see `too_slow`).
+    pub fn tight(&self) -> bool {
+        self.narrow() || self.way.carries.is_none() && !self.short()
+    }
+
     /// Whether the last picture is still being made sharp.
     pub fn sharpening(&self) -> bool {
         self.sharpen > 0
@@ -12390,20 +12978,29 @@ pub fn judge(codec: CodecFormat, wanted: u32, work: f32) -> Option<bool> {
 /// line has room for it there is no reason to keep it so busy. Then the graphics chip takes over. As
 /// soon as the screen rests AV1 is back, when nobody notices the change; if it turns out to be too
 /// slow again and again, that takes longer every time.
+///
+/// Not over a tight line (`Line::tight`), though. A graphics chip cannot make a picture of a page
+/// that scrolls as small as it is told to: measured with an Intel chip and H264, 5 to 11 kB each at
+/// the lowest quality, where AV1 needs 1 to 3 for a sharp one. Forty or fifty of them a second are
+/// more than such a line carries, so they pile up on the way, and all of them are blurred. There
+/// AV1 stays, with as many pictures a second as the processor manages, and if the chip has the turn
+/// when the line turns out to be tight, AV1 is back at once.
 struct Turn {
     /// Since when the graphics chip has its turn, and how often it came to that.
     since: Option<Instant>,
     times: u32,
     /// Since when AV1 has been back.
     back: Option<Instant>,
+    /// When AV1 came back because the line was tight.
+    tight: Option<Instant>,
 }
 
-static TURN: Mutex<Turn> = Mutex::new(Turn { since: None, times: 0, back: None });
+static TURN: Mutex<Turn> = Mutex::new(Turn { since: None, times: 0, back: None, tight: None });
 
-/// `work`: the usual time for one picture with AV1, in ms. `narrow`: the line carries so little that
-/// some pictures less are better than coarse or late ones. Returns whether it is too long.
-pub fn too_slow(wanted: u32, work: f32, narrow: bool) -> bool {
-    TURN.lock().unwrap().too_slow(wanted, work, narrow, Instant::now())
+/// `work`: the usual time for one picture with AV1, in ms. `tight`: see `Line::tight`. Returns
+/// whether it is too long.
+pub fn too_slow(wanted: u32, work: f32, tight: bool) -> bool {
+    TURN.lock().unwrap().too_slow(wanted, work, tight, Instant::now())
 }
 
 /// A film is shown, and the graphics chip can do that as well.
@@ -12411,9 +13008,10 @@ pub fn film() {
     TURN.lock().unwrap().film(Instant::now());
 }
 
-/// `still`: how long nothing has changed on the screen. Returns whether AV1 is to be used again.
-pub fn rested(still: Duration) -> bool {
-    TURN.lock().unwrap().rested(still, Instant::now())
+/// `still`: how long nothing has changed on the screen. `tight`: see `Line::tight`. Returns
+/// whether AV1 is to be used again.
+pub fn rested(still: Duration, tight: bool) -> bool {
+    TURN.lock().unwrap().rested(still, tight, Instant::now())
 }
 
 impl Turn {
@@ -12421,9 +13019,13 @@ impl Turn {
     const FIRST: Duration = Duration::from_secs(20);
     const LONGEST: Duration = Duration::from_secs(600);
 
-    fn too_slow(&mut self, wanted: u32, work: f32, narrow: bool, now: Instant) -> bool {
-        let most = (1200.0 / wanted.max(1) as f32).min(30.0) * if narrow { 1.5 } else { 1.0 };
-        if work <= most || self.since.is_some() {
+    fn too_slow(&mut self, wanted: u32, work: f32, tight: bool, now: Instant) -> bool {
+        let most = (1200.0 / wanted.max(1) as f32).min(30.0);
+        if tight || work <= most || self.since.is_some() {
+            return false;
+        }
+        // What is known of a line changes; not back and forth with it.
+        if self.tight.map_or(false, |tight| now < tight + Self::FIRST) {
             return false;
         }
         // It was quick enough for a long time, so this is something else.
@@ -12444,13 +13046,18 @@ impl Turn {
         }
     }
 
-    fn rested(&mut self, still: Duration, now: Instant) -> bool {
+    fn rested(&mut self, still: Duration, tight: bool, now: Instant) -> bool {
         let Some(since) = self.since else {
             return false;
         };
-        let wait = (Self::FIRST * 2u32.pow((self.times - 1).min(5))).min(Self::LONGEST);
-        if still < Self::STILL || now < since + wait {
-            return false;
+        if tight {
+            log::info!("smooth: the line is tight, AV1 takes over again");
+            self.tight = Some(now);
+        } else {
+            let wait = (Self::FIRST * 2u32.pow((self.times - 1).min(5))).min(Self::LONGEST);
+            if still < Self::STILL || now < since + wait {
+                return false;
+            }
         }
         self.since = None;
         self.back = Some(now);
@@ -12947,6 +13554,174 @@ pub fn taken(picture: &VideoFrame) -> Option<i64> {
         _ => return None,
     };
     frames.frames.last().map(|f| f.pts)
+}
+
+/// Whether the picture can be decoded without any other ("key frame"): a stream begins with such
+/// a one, and the other computer sends one whenever it is asked to.
+pub fn complete(picture: &VideoFrame) -> bool {
+    use video_frame::Union::*;
+    match picture.union.as_ref() {
+        Some(Vp8s(f) | Vp9s(f) | Av1s(f) | H264s(f) | H265s(f)) => f.frames.iter().any(|f| f.key),
+        _ => false,
+    }
+}
+
+/// What is done with a picture that has arrived, see `Waiting`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Take {
+    /// A complete one: it goes to the decoder by the direct way, and those after it can be
+    /// used again.
+    Complete,
+    /// It joins the row.
+    Wait,
+    /// It is left out; `ask`: a complete one is to be asked for now.
+    LeftOut { ask: bool },
+}
+
+/// The pictures that wait for the decoder.
+///
+/// Every picture but a complete one is made from the one before it, so the decoder needs them all
+/// and in order. They wait for it in a row with room for a certain number. That is enough unless
+/// they come faster than they can be decoded for seconds on end: 120 pictures a second were asked
+/// for and the processor of the viewer decodes 80, or a line that stood still delivers everything
+/// at once. When the row was full the oldest one used to be thrown away. The decoder then got
+/// pictures that lacked the one before them, AV1 answers that with an error for each of them until
+/// the next complete one, and after three errors the format was given up for as long as the window
+/// stayed open: a graphics chip had to make the pictures from then on, several times as big, which
+/// a narrow line does not carry.
+///
+/// So now the ones that wait are left as they are. The one that has no room is left out, and so is
+/// every one after it until the next complete one, which is asked for at once and again every
+/// second until it is there; never more often than that, so that a decoder which cannot keep up at
+/// all is not sent one big picture after the other on top of it.
+#[derive(Debug, Default)]
+pub struct Waiting {
+    /// Since when pictures are left out, how many, and when a complete one was asked for last.
+    since: Option<Instant>,
+    left_out: u32,
+    asked: Option<Instant>,
+}
+
+impl Waiting {
+    const ASK_AGAIN: Duration = Duration::from_secs(1);
+
+    /// `complete`: see `complete`. `full`: there is no room in the row.
+    pub fn take(&mut self, complete: bool, full: bool, now: Instant) -> Take {
+        if complete {
+            if let Some(since) = self.since.take() {
+                log::info!(
+                    "decoder: goes on with a complete picture after {} ms, {} were left out",
+                    now.saturating_duration_since(since).as_millis(),
+                    self.left_out
+                );
+            }
+            self.left_out = 0;
+            return Take::Complete;
+        }
+        if self.since.is_none() {
+            if !full {
+                return Take::Wait;
+            }
+            self.since = Some(now);
+            log::info!("decoder: more pictures are waiting than there is room for, the next ones are left out until a complete one");
+        }
+        self.left_out += 1;
+        let ask = self.asked.map_or(true, |asked| asked + Self::ASK_AGAIN <= now);
+        if ask {
+            self.asked = Some(now);
+        }
+        Take::LeftOut { ask }
+    }
+}
+
+/// What the decoder gets, see `Chain`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Next {
+    Decode,
+    /// The picture is of no use to it; `ask`: a complete one is to be asked for now.
+    LeaveOut { ask: bool },
+}
+
+/// Keeps the decoder to pictures that it can make something of.
+///
+/// A decoder that is new, and one that could not decode a picture, can only go on with a complete
+/// one; everything else fails, whatever the reason was the first time. Those failures used to be
+/// counted, and three of them meant that the format was given up. Now the pictures in between are
+/// left out and a complete one is asked for; only a complete picture that cannot be decoded says
+/// that the decoder is of no use (`VideoHandler::handle_frame`). If pictures keep failing right
+/// after complete ones, that says so too (`hopeless`).
+#[derive(Debug, Default)]
+pub struct Chain {
+    /// Since when the decoder waits for a complete picture, how many were left out, and when one
+    /// was asked for last.
+    broken: Option<Instant>,
+    left_out: u32,
+    asked: Option<Instant>,
+    /// When pictures could not be decoded lately.
+    failed: VecDeque<Instant>,
+}
+
+impl Chain {
+    const ASK_AGAIN: Duration = Duration::from_secs(1);
+    const LATELY: Duration = Duration::from_secs(10);
+    const HOPELESS: usize = 6;
+
+    /// `complete`: see `complete`. `fresh`: the decoder for this picture is yet to be made, because
+    /// it is the first one or of another format than the one before.
+    pub fn next(&mut self, complete: bool, fresh: bool, now: Instant) -> Next {
+        if complete {
+            if let Some(since) = self.broken.take() {
+                log::info!(
+                    "decoder: goes on with a complete picture after {} ms, {} were left out",
+                    now.saturating_duration_since(since).as_millis(),
+                    self.left_out
+                );
+            }
+            self.left_out = 0;
+            self.asked = None;
+            return Next::Decode;
+        }
+        if fresh && self.broken.is_none() {
+            self.broken = Some(now);
+            log::info!("decoder: a stream does not begin with a complete picture, waiting for one");
+        }
+        if self.broken.is_none() {
+            return Next::Decode;
+        }
+        self.left_out += 1;
+        Next::LeaveOut { ask: self.ask(now) }
+    }
+
+    /// The decoder could not decode a picture. Returns whether a complete one is to be asked for.
+    pub fn failed(&mut self, now: Instant) -> bool {
+        self.failed.push_back(now);
+        while self.failed.front().map_or(false, |at| *at + Self::LATELY < now) {
+            self.failed.pop_front();
+        }
+        if self.broken.is_none() {
+            self.broken = Some(now);
+            log::info!("decoder: a picture could not be decoded, the next ones are left out until a complete one");
+        }
+        self.ask(now)
+    }
+
+    /// The decoder was made anew without a picture being the reason.
+    pub fn renewed(&mut self, now: Instant) {
+        self.broken.get_or_insert(now);
+    }
+
+    /// Whether the decoder fails so often, complete pictures in between, that it is of no use.
+    pub fn hopeless(&self) -> bool {
+        self.failed.len() >= Self::HOPELESS
+    }
+
+    fn ask(&mut self, now: Instant) -> bool {
+        let ask = self.asked.map_or(true, |asked| asked + Self::ASK_AGAIN <= now);
+        if ask {
+            self.asked = Some(now);
+        }
+        ask
+    }
 }
 ''',
     "res/zy_encoder.py": r'''#!/usr/bin/env python3

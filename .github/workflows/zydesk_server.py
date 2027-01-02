@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ZyDesk 服务器程序改动脚本（版本 4）。
+"""ZyDesk 服务器程序改动脚本（版本 5）。
 
 放在仓库的 .github/workflows/ 目录里，由 my-windows-build.yml 的“编译服务器程序”那一步自动调用：
 先取官方开源版服务器（rustdesk/rustdesk-server）的一个固定版本（下面的 BASE），用本脚本改几处代码，再编译。
@@ -33,6 +33,28 @@
   “… taken to drop what is over … kB/s”（暂定）、“the line drops what is over … kB/s”（确认）、
   “… no longer held to … kB/s”（放弃）。
   只有服务器这样做；电脑端发数据的办法没有变。
+  （版本 5）出口带宽可以直接告诉服务器，不用它自己去认。实测（3 Mbps 的服务器，一台被控电脑在欧洲）：
+  版本 4 两小时里试了 30 次、暂定 25 次、确认 2 次（367 kB/s，正好是 3 Mbps；另一次是 289），每一次
+  都又放弃了。放弃的那些时候照旧超量发送，发给主控端的数据丢 10% 到 40%；暂定的数又常常偏低，明明
+  能过 367 kB/s，只放行 190 到 280。原因是判断依据不干净：连欧洲的那一路，路上本来就丢六分之一的包，
+  和出口超量丢的包混在一起，从丢包的规律里认不准。
+  现在在服务器程序运行的目录里（放钥匙的那个目录，一般是 /opt/rustdesk/data）放一个文件
+  zy-exit-kbit，里面写所买的出口带宽，单位 kbit/s，例如 3 Mbps 就写 3000：
+      echo 3000 | sudo tee /opt/rustdesk/data/zy-exit-kbit
+  中继每 5 秒看一次这个文件，改了不用重启，正在进行的远程也不会断。有了这个文件：
+  - 所有连接合起来，从第一个数据包起就不超过这个带宽的 97%（剩下的留给服务器上别的东西：注册、
+    更新下载、远程管理），丢不丢包都不改；
+  - 几个远程同时进行时平分，发得少的（鼠标键盘、小画面）先保证，和版本 4 一样；眼下没人用的
+    额度不扣着，谁有大画面要发就立刻给谁；
+  - 刚才没用掉的额度可以一下子用掉，最多 0.3 秒的量（3 Mbps 时约 105 kB，一张大画面）。实测这台
+    服务器的出口允许的比这多（0.3 到 0.5 秒的量）；想改的话在文件里带宽后面空一格再写一个毫秒数，
+    例如“3000 200”；
+  - 连远处电脑的那一路照常带修复包（那一路的丢包不是出口造成的），也算在总量里；
+  - 日志里每分钟有一行“exit: … kB/s went out on average in the last minute, … % of it was lost”，
+    设定生效时有一行“exit: set by the operator …”。这个丢包数把所有连接算在一起：连着远处电脑时，
+    那条线路自己丢的包也在里面（往那边发得越多、线路越差，这个数越大）；只有近处的远程在用时
+    应当接近 0，那时还一直不小，说明写的数比实际带宽大，改小一点。
+  删掉这个文件，就回到版本 4 的办法（自己认）。升级了带宽，记得改这个数。
   传输格式没有变，新旧版本的软件都能连。
 
 二、注册服务器（hbbs）：帮两台电脑“直连”（数据不经过服务器）
@@ -58,7 +80,7 @@ import os
 import re
 import sys
 
-SERVER_VERSION = "4"
+SERVER_VERSION = "5"
 
 # 官方开源版服务器的固定版本（2026-12-05 的提交，版本号 1.1.17）。
 # 编译文件从这里读取，换版本时只改这一处（换了以后要重新核对下面的每一处改动）。
@@ -1035,6 +1057,11 @@ enum News {
     Proved(f64),
     /// It is no longer taken for one.
     Gone(f64),
+    /// The operator has set it, or taken that back (0).
+    Set(f64),
+    /// Once a minute at a set rate: what went out on average, in bytes a second, and the part
+    /// of it that was lost.
+    Minute(f64, f64),
 }
 
 /// One of the connections that share a line: when it was heard of last, the bytes a second it
@@ -1157,10 +1184,40 @@ struct Limit {
     news: Vec<News>,
     /// The connections that share it.
     users: Vec<User>,
+    /// The rate that the operator has set, if this is it (see `set_exit`).
+    fixed: Option<f64>,
+    /// For the log, once a minute while the rate is a set one: since when, the bytes of data
+    /// whose fate is known, and those of them that were lost.
+    minute: (Instant, u64, u64),
 }
 
 /// The line of a program all of whose connections share one (`Line::Shared`).
 static LINE: Mutex<Option<Limit>> = Mutex::new(None);
+/// What the operator says that line lets through, in bytes a second (the bits of an f64; 0:
+/// nothing was said), and for how many ms it makes up for what was not used: see `set_exit`.
+static EXIT: AtomicU64 = AtomicU64::new(0);
+static EXIT_BURST: AtomicU64 = AtomicU64::new(0);
+
+/// The operator knows what the line of the server lets through: it is what was paid for. Then
+/// there is nothing to find out, and nothing that could be found out wrong: that much goes out
+/// and no more, from the first packet on, whatever is lost, for as long as this stands. `burst`:
+/// for how long what was not used may be made up for at once.
+///
+/// Found out from the traffic (see `Limit`), a rate is only as good as the traffic is plain. On
+/// the server it is not: the connections to far computers lose a sixth of their packets on their
+/// own way, whatever is sent, and they go out over the same line. Measured, the server tried a
+/// rate thirty times in two hours, took one twenty-five times, proved one twice, and let every
+/// one of them go again.
+pub fn set_exit(exit: Option<(f64, Duration)>) {
+    let (rate, burst) = exit.map_or((0.0, Duration::ZERO), |(rate, burst)| (rate.max(LEAST_PACE), burst));
+    EXIT.store(if exit.is_some() { rate.to_bits() } else { 0 }, Ordering::Relaxed);
+    EXIT_BURST.store(burst.as_millis() as u64, Ordering::Relaxed);
+}
+
+fn exit() -> Option<(f64, Duration)> {
+    let rate = EXIT.load(Ordering::Relaxed);
+    (rate != 0).then(|| (f64::from_bits(rate), Duration::from_millis(EXIT_BURST.load(Ordering::Relaxed))))
+}
 static IDS: AtomicU64 = AtomicU64::new(1);
 
 impl Limit {
@@ -1207,12 +1264,18 @@ impl Limit {
             forget_after,
             news: Vec::new(),
             users: Vec::new(),
+            fixed: None,
+            minute: (now, 0, 0),
         }
     }
 
     /// A segment of `bytes` of data that left at `at` arrived, or is lost.
     fn note(&mut self, at: Instant, bytes: u64, lost: bool, saved: bool) {
         let bytes = (bytes as usize + SEGMENT_ON_THE_LINE) as u32;
+        self.minute.1 += bytes as u64;
+        if lost {
+            self.minute.2 += bytes as u64;
+        }
         self.fates.push_back(Fate { at, bytes, lost, saved });
         if !lost {
             self.arrived(at, bytes);
@@ -1554,13 +1617,53 @@ impl Limit {
 
     /// Whether this line drops what is over a certain rate, and what that rate is. `srtt`: the
     /// round trip of the connection that asks; `held`: how often it had to wait for the rate.
-    fn judge(&mut self, now: Instant, srtt: Duration, held: u32) {
+    fn judge(&mut self, now: Instant, srtt: Duration, held: u32, fixed: Option<(f64, Duration)>) {
         if held > 0 {
             self.held += held;
             self.held_at = now;
         }
         if now < self.judge_at {
             return;
+        }
+        match fixed {
+            Some((rate, burst)) => {
+                // The operator has said what the line lets through (see `set_exit`): that is
+                // the rate, and what is lost does not change it.
+                self.judge_at = now + LIMIT_EVERY.max(srtt / 4);
+                if self.fixed != Some(rate) {
+                    self.fixed = Some(rate);
+                    self.set(Some(rate), false, now);
+                    self.trial = None;
+                    self.lowered = None;
+                    self.topped = true;
+                    self.mature = true;
+                    // Connections to computers far away lose packets on their own way, and for
+                    // those the repair packets are needed: they stay, within the rate.
+                    self.sure = false;
+                    self.minute = (now, 0, 0);
+                    self.tell(News::Set(rate));
+                }
+                self.burst = burst;
+                self.fates.clear();
+                self.others.clear();
+                let since = now.saturating_duration_since(self.minute.0);
+                if since >= Duration::from_secs(60) {
+                    let (_, sent, lost) = self.minute;
+                    if sent > 0 {
+                        self.tell(News::Minute(sent as f64 / since.as_secs_f64(), lost as f64 / sent as f64));
+                    }
+                    self.minute = (now, 0, 0);
+                }
+                return;
+            }
+            None if self.fixed.is_some() => {
+                // Taken back: as if nothing had ever been known of the line.
+                let users = std::mem::take(&mut self.users);
+                *self = Limit::new(now, self.forget_after);
+                self.users = users;
+                self.tell(News::Set(0.0));
+            }
+            None => {}
         }
         self.judge_at = now + LIMIT_EVERY.max(srtt / 4);
         let window = LIMIT_WINDOW.max(srtt * 2 + Duration::from_millis(100));
@@ -1996,6 +2099,13 @@ impl Limit {
                 part = gets;
             }
         }
+        if self.fixed.is_some() {
+            // What nobody needs at the moment is not kept from anybody. A connection that has
+            // sent little of late would otherwise have to wait for its part to grow when a big
+            // picture comes, although the line is free; and nothing has to be learned from who
+            // waits, as it has while the rate is being found out.
+            part += left / needs.len() as f64;
+        }
         Some(part.max(LEAST_PACE))
     }
 }
@@ -2164,8 +2274,9 @@ impl Control {
         }
         let srtt = self.srtt.unwrap_or_default();
         let (id, usage, held) = (self.id, self.usage.2, std::mem::take(&mut self.limit_held));
+        let fixed = if self.limits.line == Line::Shared { exit() } else { None };
         let (limited, sure, tried, burst, news) = self.with_limit(|limit| {
-            limit.judge(now, srtt, held);
+            limit.judge(now, srtt, held, fixed);
             let part = limit.part(id, now, usage, held > 0);
             (part, limit.sure, limit.trial.is_some(), limit.burst, limit.take_news())
         });
@@ -4036,6 +4147,18 @@ impl Link {
                             News::Taken(rate) => ("the losses went away with it; for now the line is taken to drop what is over", rate),
                             News::Proved(rate) => ("the line drops what is over", rate),
                             News::Gone(rate) => ("not such a line after all, or not used for long; no longer held to", rate),
+                            News::Set(rate) => {
+                                if rate > 0.0 {
+                                    log::info!("exit: set by the operator, all connections together are held to {:.0} kB/s", rate / 1024.0);
+                                } else {
+                                    log::info!("exit: no longer set by the operator, what the line lets through is found out again");
+                                }
+                                continue;
+                            }
+                            News::Minute(used, lost) => {
+                                log::info!("exit: {:.0} kB/s went out on average in the last minute, {:.1} % of it was lost", used / 1024.0, lost * 100.0);
+                                continue;
+                            }
                         };
                         log::info!("UDP with {}: {} {:.0} kB/s", self.peer, what, rate / 1024.0);
                     }
@@ -4249,10 +4372,71 @@ impl Drop for Place {
     }
 }
 
+/// What the operator has written about the line of this server (see `zy_link::set_exit`): a file
+/// in the folder the program runs in, which is where its key is. In it the rate that was paid
+/// for, in kbit/s, and after a blank, if wanted, for how many ms the line makes up for what was
+/// not used. It is looked at every few seconds, so it can be changed while sessions are on.
+/// Without the file, what the line lets through is found out from the traffic.
+const EXIT_FILE: &str = "zy-exit-kbit";
+/// The part of that rate for the relay. The rest is for whatever else leaves the server: the
+/// other services, updates that computers fetch, its own management.
+const EXIT_PART: f64 = 0.97;
+const EXIT_BURST: Duration = Duration::from_millis(300);
+
+#[derive(Default)]
+struct Exit {
+    text: Option<String>,
+}
+
+impl Exit {
+    fn parse(text: &str) -> Option<(f64, Duration)> {
+        let mut words = text.split_whitespace();
+        let kbit: f64 = words.next()?.parse().ok()?;
+        let burst = match words.next() {
+            Some(ms) => Duration::from_millis(ms.parse().ok()?),
+            None => EXIT_BURST,
+        };
+        let sound = (100.0..=10_000_000.0).contains(&kbit) && burst <= Duration::from_secs(2);
+        (sound && words.next().is_none()).then_some((kbit, burst))
+    }
+
+    fn look(&mut self) {
+        let text = std::fs::read_to_string(EXIT_FILE).ok().map(|text| text.trim().to_owned());
+        if text == self.text {
+            return;
+        }
+        match text.as_deref().map(Self::parse) {
+            None => {
+                log::info!("exit: {EXIT_FILE} is gone, what the line lets through is found out from the traffic");
+                zy_link::set_exit(None);
+            }
+            Some(Some((kbit, burst))) => {
+                let rate = kbit * 125.0 * EXIT_PART;
+                log::info!(
+                    "exit: {EXIT_FILE} says {kbit:.0} kbit/s; the relay sends no more than {:.0} kB/s, and {} ms of it at once",
+                    rate / 1024.0,
+                    burst.as_millis()
+                );
+                zy_link::set_exit(Some((rate, burst)));
+            }
+            Some(None) => {
+                log::warn!(
+                    "exit: {EXIT_FILE} is not understood ({:?}): the rate in kbit/s is expected, 3000 for 3 Mbit/s; what the line lets through is found out from the traffic",
+                    text.as_deref().unwrap_or_default()
+                );
+                zy_link::set_exit(None);
+            }
+        }
+        self.text = text;
+    }
+}
+
 async fn run(socket: Arc<UdpSocket>, key: String, limiter: Limiter) {
     let mut peers: HashMap<SocketAddr, Peer> = HashMap::new();
     let greetings = Greetings::default();
     let mut tidy = interval(Duration::from_secs(5));
+    let mut exit = Exit::default();
+    exit.look();
     let mut buf = vec![0u8; 2048];
     loop {
         let (n, addr) = tokio::select! {
@@ -4266,6 +4450,7 @@ async fn run(socket: Arc<UdpSocket>, key: String, limiter: Limiter) {
             },
             _ = tidy.tick() => {
                 peers.retain(|_, peer| !peer.inbox.is_closed());
+                exit.look();
                 continue;
             }
         };
@@ -4327,6 +4512,17 @@ async fn run(socket: Arc<UdpSocket>, key: String, limiter: Limiter) {
 mod tests {
     use super::*;
     use hbb_common::{protobuf::Message as _, rendezvous_proto::*, timeout, tokio::net::TcpStream};
+
+    #[test]
+    fn what_the_operator_wrote_about_the_exit() {
+        assert_eq!(Exit::parse("3000"), Some((3000.0, EXIT_BURST)));
+        assert_eq!(Exit::parse(" 3000 100\n"), Some((3000.0, Duration::from_millis(100))));
+        assert_eq!(Exit::parse("200000"), Some((200000.0, EXIT_BURST)));
+        // 3 is not 3 Mbit/s, and nothing is guessed
+        for bad in ["", "3", "3M", "3000 x", "3000 100 5", "-3000", "3000 5000", "3000kbit"] {
+            assert_eq!(Exit::parse(bad), None, "{bad:?}");
+        }
+    }
 
     async fn relay(key: &str) -> (Serving, SocketAddr) {
         let socket = bind(Some(Ipv4Addr::LOCALHOST.into()), 0).await.unwrap();
